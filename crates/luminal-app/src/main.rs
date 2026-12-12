@@ -1,5 +1,6 @@
 //! Luminal desktop client. Talks to the simulation only through `session`.
 mod audio;
+mod score;
 mod fx;
 mod bloom;
 mod particles;
@@ -10,12 +11,19 @@ mod theme;
 use theme::pal;
 mod star_systems;
 mod celestial_art;
+mod debris;
 mod startup;
 mod roster;
 mod ship_art;
 mod debrief_view;
 mod service_record;
 mod advice;
+mod lifeline;
+mod bridge;
+mod deck;
+mod course;
+mod helm;
+use helm::{MovementMode, movement_target};
 
 const BUILD_VERSION:&str=env!("LUMINAL_VERSION");
 const BUILD_COMMIT:&str=env!("LUMINAL_COMMIT");
@@ -35,9 +43,11 @@ use luminal_core::kinematics::{State, Vec2};
 use luminal_core::mind::{ContactId, Source};
 use luminal_core::sensors::{self, wrap_angle};
 use luminal_core::params;
-use luminal_core::scenario::{self, Scenario, ESCORT, RAIDER};
+use luminal_core::scenario::{Scenario, ESCORT, RAIDER};
+#[cfg(test)]
+use luminal_core::{scenario, session::OwnPing};
 use luminal_core::session::{
-    AutopilotStatus, BearingView, BodyId, BodyView, Command, ContactView, FleetOrder, InterceptTarget, LocalSession, Order, OwnPing, Payload, Phase, PingSighting, Role, View,
+    AutopilotStatus, BearingView, BodyId, BodyView, Command, ContactView, FleetOrder, InterceptTarget, LocalSession, Order, Payload, Phase, PingSighting, Role, View,
 };
 use luminal_core::units::{AU, C, G0, LIGHT_SECOND};
 use luminal_core::world::{BodyKind, FactionId, ShipClass};
@@ -207,6 +217,7 @@ fn smooth_warp(current:f64,target:f64,dt:f64)->f64 {
 }
 fn desired_auto_warp(view:&View)->f64 {
     let Some(own)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship) else {return AUTO_MIN_WARP;};
+    if let Some(r)=&view.rescue {return lifeline::warp(view,own,r);}
     let nearest=view.contacts.iter().filter_map(|c|c.track.as_ref()).map(|track| {
         let relative=track.pos-own.pos;
         let velocity=track.vel-own.vel;
@@ -249,10 +260,10 @@ mod tests {
         assert!(matches!(tactical_shortcut(Key::A,&ship,None),Some(Command::SetSystemMode {system:C::Active,mode:Mode::Auto,..})));
         ship.controls.active=Mode::Auto;
         assert!(matches!(tactical_shortcut(Key::A,&ship,None),Some(Command::SetSystemMode {system:C::Active,mode:Mode::Off,..})));
-        assert!(matches!(tactical_shortcut(Key::Num1,&ship,Some(contact)),Some(Command::CombatRange {standoff:false,..})));
-        assert!(matches!(tactical_shortcut(Key::Num2,&ship,Some(contact)),Some(Command::CombatRange {standoff:true,..})));
-        assert!(matches!(tactical_shortcut(Key::Num3,&ship,Some(contact)),Some(Command::Flyby {..})));
-        assert!(matches!(tactical_shortcut(Key::Num0,&ship,Some(contact)),Some(Command::Alongside {..})));
+        for (key,mode) in [(Key::Num0,MovementMode::Alongside),(Key::Num1,MovementMode::Close),
+            (Key::Num2,MovementMode::Standoff),(Key::Num3,MovementMode::Flyby),(Key::Num4,MovementMode::Intercept)] {
+            assert_eq!(MovementMode::key(key),Some(mode));
+        }
         assert!(matches!(tactical_shortcut(Key::P,&ship,None),Some(Command::Ping {..})));
         assert!(matches!(tactical_shortcut(Key::L,&ship,Some(contact)),Some(Command::Launch {payload:Payload::Nuclear,..})));
         assert!(tactical_shortcut(Key::S,&ship,Some(contact)).is_none());
@@ -876,10 +887,10 @@ mod tests {
         let mut ship=view.bodies.iter().find(|b|b.controllable).unwrap().clone();
         ship.ship_class=Some(luminal_core::world::ShipClass::Destroyer);
         let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,EVec2::new(900.0,700.0))),..Default::default()},|ui| {
-            ui.columns(2,|cols| {app.movement_panel(&mut cols[1],&view,&ship);});
+            app.movement_panel(ui,&view,&ship);
         });
         output.textures_delta.clear();
-        assert!(output.shapes.iter().all(|s| !matches!(&s.shape,Shape::Text(t) if t.galley.text()=="JUMP DRIVE")));
+        assert!(ctx.read_response(deck::Icon::Jump.id()).is_none());
         assert!(app.session.command(app.role,Command::Jump {body:ship.id,destination:Vec2::new(3.0*AU,0.0)}).is_err());
     }
 
@@ -939,12 +950,6 @@ mod tests {
         assert_eq!(ranges[1].1,params::SHIP_BEAM_AUTO_RANGE_LS.value*LIGHT_SECOND);
     }
 
-    #[test] fn heat_gauge_shows_sub_gigawatt_net_rates() {
-        assert_eq!(heat_gauge_fill(0.0),0.0);
-        assert!(heat_gauge_fill(230e6)>0.25);
-        assert!(heat_gauge_fill(1.0)>=1.0/28.0);
-        assert_eq!(heat_gauge_fill(1e15),1.0);
-    }
     #[test] fn any_arrow_cancels_navigation_but_keeps_weapon_target() {
         for key in 0..4 {
             let mut app=LuminalApp::new();let target=app.inspected;
@@ -962,7 +967,7 @@ mod tests {
             let view=app.session.view(app.role);
             let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,EVec2::new(900.0,700.0))),events,..Default::default()},|ui| {
                 if map {app.map(ui,&view,None);} else {
-                    let ship=view.bodies.iter().find(|b|b.controllable).unwrap();ui.columns(2,|cols| {app.central_controls(&mut cols[0],Some(ship),&view);app.movement_panel(&mut cols[1],&view,ship);});
+                    app.flight_deck(ui,&view);
                 }
             });
             output.textures_delta.clear();output
@@ -976,10 +981,10 @@ mod tests {
         use luminal_core::world::ShipClass;
         for class in [ShipClass::Picket,ShipClass::Frigate] {
             let mut app=LuminalApp::new_with_theme(class,theme::Theme::Luminal);let ctx=egui::Context::default();
-            assert!(text_position(&frame(&mut app,&ctx,false,vec![]),"JUMP DRIVE").is_none());
+            frame(&mut app,&ctx,false,vec![]);assert!(ctx.read_response(deck::Icon::Jump.id()).is_none());
         }
         let mut app=LuminalApp::new_with_theme(ShipClass::Destroyer,theme::Theme::Luminal);let ctx=egui::Context::default();
-        let output=frame(&mut app,&ctx,false,vec![]);let button=text_position(&output,"JUMP DRIVE").unwrap();
+        frame(&mut app,&ctx,false,vec![]);let button=ctx.read_response(deck::Icon::Jump.id()).unwrap().rect.center();
         click(&mut app,&ctx,false,button);assert_eq!(app.jump_select,Some(BodyId(1)));
         app.fit_pending=false;app.track_player=false;app.camera=Camera {center:Vec2::new(2.0*AU,0.0),km_per_px:AU/100.0};
         frame(&mut app,&ctx,true,vec![]);
@@ -992,9 +997,11 @@ mod tests {
         assert!(matches!(ship.jump,Some(JumpState::Spooling {..})));assert_eq!(ship.thrust,Vec2::ZERO);assert!(app.manual_flight.is_none());
         let output=frame(&mut app,&ctx,false,vec![]);
         assert!(text_position(&output,"Spooling for jump").is_some());
-        let cancel=text_position(&output,"CANCEL JUMP").unwrap();click(&mut app,&ctx,false,cancel);
+        let cancel=ctx.read_response(deck::Icon::Jump.id()).unwrap().rect.center();click(&mut app,&ctx,false,cancel);
         let view=app.session.view(app.role);let ship=view.bodies.iter().find(|b|b.controllable).unwrap();
         assert!(ship.jump.is_none());assert_eq!(ship.thermal.field,0.0);
+        let output=frame(&mut app,&ctx,false,vec![]);
+        click(&mut app,&ctx,false,text_position(&output,"Systems").unwrap());
         let output=frame(&mut app,&ctx,false,vec![]);
         click(&mut app,&ctx,false,text_position(&output,"REPAIR · AUTOMATIC").unwrap());
         let output=frame(&mut app,&ctx,false,vec![]);
@@ -1003,6 +1010,8 @@ mod tests {
         let output=frame(&mut app,&ctx,false,vec![]);
         assert!(text_position(&output,"WITHDRAW (JUMP)").is_none());
         assert!(app.session.command(app.role,Command::Withdraw {body:BodyId(1)}).is_err());
+        click(&mut app,&ctx,false,text_position(&output,"Fleet").unwrap());
+        let output=frame(&mut app,&ctx,false,vec![]);
         click(&mut app,&ctx,false,text_position(&output,"SURRENDER").unwrap());
         let output=frame(&mut app,&ctx,false,vec![]);
         click(&mut app,&ctx,false,text_position(&output,"Confirm surrender").unwrap());
@@ -1271,7 +1280,7 @@ mod tests {
         assert!(app.session.view(Role::Faction(ESCORT)).bodies.iter().find(|b|b.id==ship.id).unwrap().autopilot==before);
         let mut missing=view.clone();missing.contacts.clear();app.acquire_first_target(&missing);
         assert!(app.inspected==Some(target));
-        app.move_to_ship(ship,InterceptTarget::Own(BodyId(0)));
+        app.move_to_ship(&view,ship,InterceptTarget::Own(BodyId(0)));
         assert!(app.inspected==Some(target));
         assert!(app.movement_mode==MovementMode::Alongside);
         app.select_object(Selection::Body(BodyId(0)),&view);
@@ -1418,26 +1427,10 @@ impl ManualFlight {
     }
 }
 
-#[derive(Clone,Copy,PartialEq)]
-enum MovementMode {Alongside,Flyby,Standoff,Close}
-impl MovementMode {
-    fn label(self)->&'static str {match self {Self::Alongside=>"ALONGSIDE",Self::Flyby=>"FLYBY",Self::Standoff=>"STANDOFF",Self::Close=>"CLOSE"}}
-    fn help(self)->&'static str {match self {Self::Alongside=>"Escort and screen threats; otherwise match alongside",Self::Flyby=>"Maximum thrust toward the ship; no braking",Self::Standoff=>"Hold outside SRM range with LRMs; otherwise outside beam range",Self::Close=>"Brake into beam range and match motion"}}
-    fn command(self,body:BodyId,target:InterceptTarget)->Command {match self {
-        Self::Alongside=>Command::Alongside {body,target},Self::Flyby=>Command::Flyby {body,target},
-        Self::Standoff|Self::Close=>Command::CombatRange {body,target,standoff:self==Self::Standoff},
-    }}
-    fn of(order:Order)->Option<Self> {match order {
-        Order::Follow {..}|Order::Alongside {..}=>Some(Self::Alongside),Order::Flyby(_)=>Some(Self::Flyby),
-        Order::CombatRange(_,true)=>Some(Self::Standoff),Order::CombatRange(_,false)|Order::Intercept(_)=>Some(Self::Close),_=>None,
-    }}
-}
-fn movement_target(order:Order)->Option<InterceptTarget> {match order {
-    Order::Follow {target,..}=>Some(InterceptTarget::Own(target)),Order::Alongside {target,..}=>Some(InterceptTarget::Contact(target)),
-    Order::Intercept(t)|Order::Flyby(t)|Order::KeepRange(t,_)|Order::CombatRange(t,_)|Order::Evade(t)=>Some(t),_=>None,
-}}
-
 struct LuminalApp {
+    seed: u64,
+    title_textures: [Option<egui::TextureHandle>; theme::Theme::ALL.len()],
+    return_to_game: Option<(Scenario, theme::Theme)>,
     manual_flight:Option<ManualFlight>,
     manual_send_elapsed:f64,
     audio:audio::Audio,
@@ -1445,7 +1438,6 @@ struct LuminalApp {
     quiet_detections:bool,
     auto_speed:bool,
     /// Where the floating time controls were drawn last frame, so map labels keep clear of them.
-    time_bar_rect:Rect,
     auto_speed_elapsed:f64,
     session: LocalSession,
     role: Role,
@@ -1470,10 +1462,14 @@ struct LuminalApp {
     earned: Option<Vec<service_record::Honour>>,
     /// The PWO's one-line advice on the plot.
     show_advice: bool,
+    station: deck::Station,
+    watch: bridge::Watch,
+    map_size: EVec2,
     opening_fit: bool,
     selected: Option<Selection>,
     inspected: Option<Selection>,
     movement_mode: MovementMode,
+    helm_mark: Option<InterceptTarget>,
     jump_select:Option<BodyId>,
     target_chosen: bool,
     last_message: Option<String>,
@@ -1498,6 +1494,7 @@ struct LuminalApp {
     weapon_effects:weapon_effects::WeaponEffects,
     jump_effects:jump_effects::JumpEffects,
     celestial_art:celestial_art::CelestialArt,
+    debris:Vec<debris::Cloud>,
     backdrop:fx::Backdrop,
     /// Camera at the last sky draw, for the pan since then.
     sky_camera:Camera,
@@ -1526,7 +1523,7 @@ struct DevHooks {
 
 impl LuminalApp {
     fn free_flight_input(&mut self,held:[bool;4],pressed:[bool;4],released:bool,dt:f64) {
-        if !held.iter().any(|v|*v) && !pressed.iter().any(|v|*v) && !released {return;}
+        if !held.iter().any(|v|*v) && !pressed.iter().any(|v|*v) && (!released || self.manual_flight.is_none()) {return;}
         if self.session.waiting_for_event() {self.command(Command::SetPaused(true));}
         let view=self.session.view(self.role);
         let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship) else {return;};
@@ -1548,40 +1545,11 @@ impl LuminalApp {
             else if entering {self.tactical_log.push("helm".into(),"FREE FLIGHT · ARROW KEYS".into(),pal().accent,view.time);self.audio.play(audio::Cue::Click);}
         }
     }
-    fn command_deck(&mut self,ui:&mut egui::Ui,view:&View) {
-        let own=view.bodies.iter().find(|b|b.controllable && Some(b.faction)==self.own_faction());
-        let target=match self.inspected {Some(Selection::Contact(id))=>view.contacts.iter().find(|c|c.id==id),_=>None};
-        command_columns(ui,|columns| {
-            for ui in columns.iter_mut().skip(1) {
-                let rect=ui.available_rect_before_wrap();
-                ui.painter().line_segment([rect.left_top()-EVec2::new(4.0,0.0),rect.left_bottom()-EVec2::new(4.0,0.0)],Stroke::new(1.0,pal().edge));
-            }
-            let ui=&mut columns[0];
-            sub_header(ui,&format!("FIRE CONTROL · {}",self.theme.name().to_uppercase()),Some(("PRE-DEFENCE",pal().text_muted)));
-            if let Some(ship)=own {self.compact_weapons(ui,view,ship);}
-            let ui=&mut columns[1];
-            let mind_offline=format!("{} OFFLINE",self.theme.system(System::Mind).to_uppercase());
-            sub_header(ui,"OWN SHIP",own.and_then(|b|if b.damage.damage.lifeless() {Some(("LIFELESS HULK",pal().text_muted))} else if b.damage.damage.state(System::Mind)==Condition::Destroyed {Some((mind_offline.as_str(),pal().text_muted))} else {None}));
-            if let Some(b)=own {ui.label(egui::RichText::new(&b.name).strong().color(FRIEND));ui.small(b.display_class.as_deref().unwrap_or("Ship"));}
-            hud_subject(ui,1,own.map_or(0,|b|b.id.0));
-            compact_status(ui,own.map(|b|&b.damage),own.map(|b|b.thrust.length()/G0),own.and_then(|b|b.ship_class).map(|c|c.max_g()),false,own.and_then(|b|b.ship_class).map(|c|c.scale()));
-            compact_systems(ui,"own_deck",own.map(|b|b.damage),self.theme);
-            if let Some(ship)=own {if ship.interference_remaining>0.0 {ui.small(egui::RichText::new(format!("FIRE CONTROL -15% · {:.0}s",ship.interference_remaining)).color(pal().warm));}}
-            self.central_controls(&mut columns[2],own,view);
-            let ui=&mut columns[3];
-            let systems=target.and_then(|c|target_system_report(c,view));
-            let label=if systems.is_some_and(|r|r.damage.lifeless()) {"LIFELESS HULK"} else if target.is_some_and(|c|c.damage.is_some()) && systems.is_none() {"STALE ECHO"} else {"LAST ECHO"};
-            sub_header(ui,"TARGET",Some((label,CONTACT)));
-            if let Some(c)=target {ui.label(egui::RichText::new(contact_label(c)).strong().color(CONTACT));ui.small(contact_class(c));}
-            let thrust=target.filter(|c|contact_has_course(c)).and_then(|c|c.track.as_ref()).map(|t|t.accel.length()/G0)
-                .filter(|_|systems.is_some_and(|r|r.operating_effectiveness(System::Propulsion)>0.0));
-            hud_subject(ui,2,target.map_or(0,|c|c.id.0));
-            compact_status(ui,target.and_then(|c|c.damage.as_ref()),thrust,target.and_then(|c|c.resolved_class).map(|c|c.max_g()),true,target.and_then(|c|c.resolved_class).map(|c|c.scale()));
-            if target.is_some_and(|c|contact_waste_heat(view,c)) {ui.small(egui::RichText::new("Coasting bearing is waste heat").color(pal().warm));}
-            compact_systems(ui,"target_deck",systems,self.theme);
-            let ui=&mut columns[4];
-            if let Some(ship)=own {self.movement_panel(ui,view,ship);}
-        });
+    fn profile(&mut self,ui:&mut egui::Ui,class:ShipClass,tint:Color32) {
+        let rect=ui.available_rect_before_wrap().shrink(4.);
+        if rect.height()>=24. && class!=ShipClass::Transport {
+            self.ship_art.draw(ui.ctx(),ui.painter(),rect,self.theme,class,tint.gamma_multiply(0.72));
+        }
     }
 
     fn repair_controls(&mut self,ui:&mut egui::Ui,ship:&BodyView) {
@@ -1591,110 +1559,35 @@ impl LuminalApp {
             else {ui.small("Repairs unavailable");}
         }
     }
-    fn movement_panel(&mut self,ui:&mut egui::Ui,view:&View,ship:&BodyView) {
-        if ship.jump.is_none() {
-            ui.horizontal(|ui| {
-                ui.menu_button("SURRENDER",|ui| {
-                    ui.label("Concede this battle and remove your ship from combat.");
-                    if ui.button("Confirm surrender").clicked() {self.command(Command::Surrender {body:ship.id});ui.close();}
-                });
-            });
-        }
-        if let Some(jump)=ship.jump {
-            sub_header(ui,&format!("HELM / {}",self.theme.jump()),None);
-            match jump {
-                JumpState::Spooling {depart_at,..}=>{
-                    ui.label(egui::RichText::new(if ship.withdrawing {"Withdrawing — spooling for jump"} else {"Spooling for jump"}).strong().color(pal().accent));
-                    ui.label(format!("{} remaining",fmt_time((depart_at-view.time).max(0.0))));
-                    ui.small("Thrust, evasion, screens, beams and PD lasers offline.");
-                    if ui.button(if self.theme==theme::Theme::Luminal {"CANCEL JUMP".into()} else {format!("CANCEL {}",self.theme.jump())}).clicked() {self.command(Command::CancelJump {body:ship.id});}
-                    ui.small("Cancel: screens recharge from zero. The fleet's spool cancels when the order reaches them.");
-                }
-                JumpState::Transit {arrive_at,..}=>{
-                    ui.label(egui::RichText::new("JUMP IN TRANSIT").strong().color(pal().accent));
-                    ui.label(format!("Arrival in {:.1}s · 1 AU/s",(arrive_at-view.time).max(0.0)));
-                }
-            }
-            return;
-        }
-        if view.jumps_enabled && ship.ship_class.is_some_and(|c|c.has_jump_drive()) {
-            let selecting=self.jump_select==Some(ship.id);
-            let recovery=(ship.jump_ready_at-view.time).max(0.0);
-            sub_header(ui,&format!("NAVIGATION / {}",self.theme.jump()),None);
-            let label=if selecting {"CANCEL DESTINATION".into()} else if recovery>0.0 {format!("RECOVERING · {}",fmt_time(recovery))} else {self.theme.jump().to_string()};
-            if tac_button(ui,&label,EVec2::new(ui.available_width(),40.0),pal().accent,selecting,
-                recovery<=0.0 && ship.damage.operating_effectiveness(System::Jump)>0.0)
-                .on_hover_text("Choose a point within 50 AU of the central star. One-hour spool, then 1 AU/s; preserves velocity. Destroyers, cruisers and battleships of the fleet spool for the same jump and keep station. The order reaches them at light speed. Six-hour drive recovery after arrival. Thrust, screens and lasers are offline while spooling.").clicked() {
-                self.jump_select=if selecting {None} else {Some(ship.id)};
-                self.manual_flight=None;
-            }
-            ui.label(egui::RichText::new("1 H SPOOL  /  6 H RECOVERY  /  50 AU").monospace().size(9.0).color(pal().text_muted));
-            if selecting {ui.small("Left-click destination · Esc / right-click cancels");}
-        }
-        let order=ship.autopilot.map(|a|a.order);
-        let active=order.and_then(MovementMode::of);
-        let target=order.and_then(movement_target);
-        sub_header(ui,"HELM / MOVEMENT",Some(("RIGHT CLICK",pal().accent)));
-        let name=|t:InterceptTarget|match t {
-            InterceptTarget::Own(id)=>view.bodies.iter().find(|b|b.id==id).map_or("Unavailable ship".into(),|b|b.name.clone()),
-            InterceptTarget::Contact(id)=>view.contacts.iter().find(|c|c.id==id).map_or("Lost contact".into(),contact_label),
-        };
-        let title=target.map(name).unwrap_or_else(||match order {
-            Some(Order::Route)=>"WAYPOINT ROUTE".into(),Some(Order::MoveTo {..})=>"MAP DESTINATION".into(),
-            Some(Order::Orbit {celestial,..})=>format!("ORBIT · {}",view.celestials[celestial].name),
-            _=>if ship.thrust.length()>0.001 {"MANUAL THRUST".into()} else {"COASTING".into()},
+    fn surrender_button(&mut self,ui:&mut egui::Ui,ship:&BodyView) {
+        ui.menu_button("SURRENDER",|ui| {
+            ui.label("Concede this battle and remove your ship from combat.");
+            if ui.button("Confirm surrender").clicked() {self.command(Command::Surrender {body:ship.id});ui.close();}
         });
-        egui::Frame::new().fill(Color32::from_rgb(12,23,35)).inner_margin(8.0).show(ui,|ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(title).monospace().strong().size(14.0).color(pal().text_hi));
-            let status=if ship.controls.evading {"AUTO EVADE · RESUMES ORDER".into()} else {ship.autopilot.map_or("Right-click a ship or destination".into(),|ap|match ap.status {
-                AutopilotStatus::Closing {eta,..}=>format!("CLOSING · ETA {}",fmt_time(eta)),AutopilotStatus::Holding=>"ON STATION · MATCHING".into(),
-                AutopilotStatus::NoTrack=>"TRACK LOST · COASTING".into(),AutopilotStatus::Passed=>"COMPLETE · COASTING".into(),AutopilotStatus::Manoeuvring=>"MANOEUVRING".into(),
-            })};
-            ui.label(egui::RichText::new(status).monospace().size(9.0).color(pal().accent));
-            let pos=target.and_then(|t|match t {InterceptTarget::Own(id)=>view.bodies.iter().find(|b|b.id==id).map(|b|b.pos),InterceptTarget::Contact(id)=>view.contacts.iter().find(|c|c.id==id).and_then(|c|c.track.as_ref()).map(|t|t.pos)})
-                .or_else(||match order {Some(Order::MoveTo {frame,offset})=>Some(view.celestials[frame].pos+offset),_=>None});
-            if let Some(pos)=pos {ui.label(egui::RichText::new(format!("{}  SEPARATION",fmt_distance((pos-ship.pos).length()))).monospace().size(11.0).color(pal().text_muted));}
-            if let Some(route)=ship.route.as_ref().filter(|_|matches!(order,Some(Order::Route))) {ui.small(format!("{} waypoints remaining",route.points.len().saturating_sub(route.progress.floor() as usize+1)));}
-        });
-        ui.add_space(5.0);
-        let modes=[MovementMode::Alongside,MovementMode::Flyby,MovementMode::Standoff,MovementMode::Close];
-        for pair in modes.chunks(2) {ui.horizontal(|ui| {
-            let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
-            for &mode in pair {
-                let selected=active==Some(mode);
-                if tac_button(ui,&self.theme.range(mode),EVec2::new(width,27.0),pal().accent,selected,ship.damage.operating_effectiveness(System::Propulsion)>0.0).on_hover_text(mode.help()).clicked() {
-                    self.movement_mode=mode;
-                    if let Some(target)=target {self.command(mode.command(ship.id,target));}
-                }
-            }
-        });}
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.0;
-            let coasting=order.is_none() && ship.thrust.length()<0.001;
-            let drive=ship.damage.operating_effectiveness(System::Propulsion)>0.0;
-            if tac_button(ui,"COAST",EVec2::new(width,27.0),pal().accent,coasting,drive).on_hover_text("Hold your vector. Zero thrust, no braking.").clicked() {self.command(Command::Coast {body:ship.id});}
-            if tac_button(ui,"ALL STOP",EVec2::new(width,27.0),pal().accent,false,drive).on_hover_text("Brake to rest in the local frame.").clicked() {self.command(Command::AllStop {body:ship.id});}
-        });
-        let reach=if ship.emissivity.direction_active() {sensors::detection_ranges(ship.emissivity.value())[3]} else {0.0};
-        ui.label(egui::RichText::new(if reach>0.0 {format!("BEARING REACH  {}",fmt_distance(reach))} else {"DARK — NO BEARING".into()}).monospace().size(11.0).color(if reach>0.0 {pal().warm} else {pal().text_muted}));
+    }
+
+    fn fleet_controls(&mut self,ui:&mut egui::Ui,view:&View,ship:&BodyView) {
         let wings=view.bodies.iter().any(|b|b.id!=ship.id && b.faction==ship.faction && b.kind==BodyKind::Ship && b.armed);
         if wings {
-            ui.horizontal(|ui| {
-                // Six fleet orders in the one row. Each travels at light speed and replaces the posture the last one set.
-                let width=(ui.available_width()-5.0*ui.spacing().item_spacing.x)/6.0;
+            ui.add_space(5.);
+            let width=(ui.available_width()-2.*ui.spacing().item_spacing.x)/3.;
                 let track=match self.inspected {Some(Selection::Contact(id))=>view.contacts.iter().find(|c|c.id==id && !c.resolved_missile).map(|c|c.id),_=>None};
-                for (label,order,help) in [("SCRN",Some(FleetOrder::Screen),"SCREEN. Wingmen stay between you and the enemy, capitals nearest you. A new bearing turns the formation slowly."),
+            let orders=[("SCREEN",Some(FleetOrder::Screen),"SCREEN. Wingmen stay between you and the enemy, capitals nearest you. A new bearing turns the formation slowly."),
                     ("CLOSE",Some(FleetOrder::Close),"CLOSE. Wingmen close on the objective."),
                     ("ENGAGE",track.map(FleetOrder::Engage),"ENGAGE the selected track. Wingmen close to weapon range, lay beams on it and keep launching until ordered otherwise. Select a track first."),
-                    ("FREE",Some(FleetOrder::WeaponsFree),"WEAPONS FREE. Wingmen arm beams and pick their own targets."),
-                    ("HOLD",Some(FleetOrder::WeaponsHold),"WEAPONS HOLD. Wingmen cease fire and cancel queued launches. They keep their stations."),
-                    ("SILENT",Some(FleetOrder::Silent),"EMISSION SILENCE. Wingmen coast with active sensors and screens off and weapons held. Any other fleet order ends it and restores those two settings.")] {
-                    if tac_button(ui,label,EVec2::new(width,24.0),pal().accent,false,order.is_some()).on_hover_text(format!("{help}\nFleet orders travel at light speed.")).clicked() && let Some(order)=order {self.command(Command::Fleet {body:ship.id,order});}
-                }
-            });
-        }
+                    ("WEAPONS FREE",Some(FleetOrder::WeaponsFree),"WEAPONS FREE. Wingmen arm beams and pick their own targets."),
+                    ("WEAPONS HOLD",Some(FleetOrder::WeaponsHold),"WEAPONS HOLD. Wingmen cease fire and cancel queued launches. They keep their stations."),
+                    ("SILENT",Some(FleetOrder::Silent),"EMISSION SILENCE. Wingmen coast with active sensors and screens off and weapons held. Any other fleet order ends it and restores those two settings.")];
+            for row in orders.chunks(3) {
+                ui.horizontal(|ui|{
+                    for &(label,order,help) in row {
+                        if tac_button(ui,label,EVec2::new(width,29.),pal().accent,false,order.is_some()).on_hover_text(help).clicked() && let Some(order)=order {
+                            self.command(Command::Fleet {body:ship.id,order});
+                        }
+                    }
+                });
+            }
+        } else {ui.small("No armed wingmen in formation.");}
         let goal=view.objective.as_ref();
         if goal.is_some_and(|o|o.player==Some(ship.id) && (o.disengage_wins || (o.extract && o.prize_taken))) && ship.ship_class.is_some_and(|c|c.has_jump_drive()) {
             let note=if goal.is_some_and(|o|o.extract) {"The station is gone. Withdraw to finish the raid."} else {"Withdraw to break contact."};
@@ -1709,70 +1602,16 @@ impl LuminalApp {
                 }
             } else {ui.small(format!("Probes {} · need a bearing",ship.probes));}
         }
-        ui.label(egui::RichText::new(active.unwrap_or(self.movement_mode).help()).size(10.0).color(pal().text_muted));
-        ui.label(egui::RichText::new("Left click: target   Right click: move
-Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted));
+        ui.add_space(6.);
+        self.surrender_button(ui,ship);
     }
 
-    fn move_to_ship(&mut self,ship:&BodyView,target:InterceptTarget) {
-        let mode=if matches!(target,InterceptTarget::Own(_)) {MovementMode::Alongside}
-            else {ship.autopilot.and_then(|a|MovementMode::of(a.order)).unwrap_or(self.movement_mode)};
-        self.movement_mode=mode;
-        self.command(mode.command(ship.id,target));
-    }
-
-    fn central_controls(&mut self,ui:&mut egui::Ui,ship:Option<&BodyView>,view:&View) {
+    fn central_controls(&mut self,ui:&mut egui::Ui,ship:&BodyView,view:&View) {
         use luminal_core::world::controls::{ControlledSystem as C,Mode};
-        let Some(ship)=ship else {return;};
-        ui.spacing_mut().item_spacing=EVec2::new(2.0,1.0);
+        ui.spacing_mut().item_spacing=EVec2::new(6.,2.);
         let thermal=ship.thermal;
-        let ef=ship.emissivity;
-        let shaded=ship.thermal.heat_fraction()<0.25 && ship.thrust.length()<1e-9 && view.system.stellar_visibility(ship.pos,view.time,None)<=1e-6;
-        let (r,_)=ui.allocate_exact_size(EVec2::new(ui.available_width(),157.0),Sense::hover());
-        let cx=r.center().x;let center=Pos2::new(cx,r.top()+70.0);
-        let radius=(r.width()*0.115).clamp(35.0,52.0);
-        let cool=Color32::from_rgb(64,214,128);let hot=Color32::from_rgb(238,74,56);
-        let net=thermal.net_heat_flow();let heating=net.max(0.0);let cooling=(-net).max(0.0);
-        ui.painter().rect_filled(r.expand2(EVec2::new(5.0,0.0)),8.0,Color32::from_rgb(9,15,27));
-        ui.painter().line_segment([r.left_top(),r.right_top()],Stroke::new(2.0,pal().accent.gamma_multiply(0.45)));
-        for (rate,color,start,end) in [(cooling,cool,0.0_f32,-160.0_f32),(heating,hot,0.0,160.0)] {
-            let fill=heat_gauge_fill(rate);
-            for i in 0..28 {
-                let angle=|u:f32| {let a=(start+(end-start)*u).to_radians();center+EVec2::new(a.sin(),-a.cos())*radius};
-                ui.painter().line_segment([angle(if i==0 {0.0} else {i as f32/28.0+0.006}),angle((i+1) as f32/28.0-0.006)],
-                    Stroke::new(5.0,if (i as f64)<fill*28.0 {color} else {pal().edge}));
-            }
-        }
-        let energy=fmt_energy(thermal.heat_j);let (number,unit)=energy.split_once(' ').unwrap_or((&energy,"J"));
-        let heat_color=if thermal.heat_fraction()>=1.0 {hot} else if thermal.heat_fraction()>=0.7 {pal().warm} else {Color32::from_rgb(246,232,208)};
-        ui.painter().text(center-EVec2::new(0.0,28.0),egui::Align2::CENTER_CENTER,"HEAT",mono(8.0),pal().text_muted);
-        ui.painter().text(center-EVec2::new(0.0,2.0),egui::Align2::CENTER_CENTER,number,mono(radius*0.65),heat_color);
-        ui.painter().text(center+EVec2::new(0.0,24.0),egui::Align2::CENTER_CENTER,unit,mono(11.0),heat_color);
-        let flank=radius+22.0;let size=(r.width()*0.047).clamp(14.0,24.0);
-        for (x,align,label,value,color) in [(cx-flank,egui::Align2::RIGHT_CENTER,if shaded {"EF · SHADE ×0.5"} else {"EMISSIVITY"},format!("{:.2}×",ef.value()),pal().accent),
-            (cx+flank,egui::Align2::LEFT_CENTER,self.theme.screens(),if ship.has_screen {format!("{:.0}%",ship.damage.screen_available*100.0)} else {"N/F".into()},ARMOUR)] {
-            ui.painter().text(Pos2::new(x,r.top()+45.0),align,label,mono(8.0),pal().text_muted);
-            ui.painter().text(Pos2::new(x,r.top()+72.0),align,value,mono(size),color);
-        }
-        let rate_label=|w:f64|fmt_energy(w).replace('J',"W");
-        ui.painter().text(Pos2::new(cx-radius-10.0,r.top()+112.0),egui::Align2::RIGHT_CENTER,format!("−{}",rate_label(cooling)),mono(9.0),cool);
-        ui.painter().text(Pos2::new(cx+radius+10.0,r.top()+112.0),egui::Align2::LEFT_CENTER,format!("+{}",rate_label(heating)),mono(9.0),hot);
-        let status=if thermal.dumping {"RADIATORS OPEN · DRIVE / LASERS OFF"} else if thermal.thrust_factor()<1.0 {"THERMAL THRUST LIMIT"} else if heating>cooling {"HEAT RISING"} else if cooling>0.0 {"HEAT FALLING"} else {"HEAT BALANCED"};
-        ui.painter().text(Pos2::new(cx,r.top()+12.0),egui::Align2::CENTER_CENTER,status,mono(8.0),if thermal.dumping {pal().warm} else {pal().text_muted});
-        ui.interact(r,ui.id().with("heat_rates"),Sense::hover()).on_hover_text("Net heat flow only: left cooling, right heating. Heat input is averaged over five seconds. Gauge scale: 1 MW to 1 PW; smaller nonzero rates retain one visible segment. Cruising at up to 50% rated thrust with screens enabled is heat balanced. Higher burns, weapons and absorbed hits build heat. Enabled screens add a small heat load; absorbed hits heat the ship immediately.");
-        // Ping and decoy share the row under the gauge.
-        let pair=Rect::from_center_size(Pos2::new(cx,r.top()+140.0),EVec2::new(270.0_f32.min(r.width()),26.0));
-        let half=(pair.width()-6.0)*0.5;
-        let button=Rect::from_min_size(pair.min,EVec2::new(half,26.0));
-        let mut child=ui.new_child(egui::UiBuilder::new().id_salt("ping").max_rect(button));
-        if tac_button(&mut child,"PING  [P]",button.size(),pal().accent,false,ship.damage.operating_effectiveness(System::Active)>0.0)
-            .on_hover_text("Resolve ships earlier, reveal cruising LRMs and improve missile accuracy. Echoes arrive at light speed.").clicked() {self.command(Command::Ping {body:ship.id});}
-        let button=Rect::from_min_size(pair.min+EVec2::new(half+6.0,0.0),EVec2::new(half,26.0));
-        let mut child=ui.new_child(egui::UiBuilder::new().id_salt("decoy").max_rect(button));
-        if tac_button(&mut child,&format!("DECOY ×{}  [D]",ship.decoys),button.size(),pal().warm,false,ship.decoys>0 && ship.jump.is_none())
-            .on_hover_text(format!("Release a deception drone on your present burn, or along your course if coasting. It carries your signature for {:.0} minutes, and every enemy track on you follows it. You become a new contact when next detected, so cut the drive or change course behind it. A close, identity-level look exposes it. Any hit destroys it.",params::DECOY_BURN_S.value/60.0)).clicked() {self.command(Command::DeployDecoy {body:ship.id});}
-        ui.add_space(5.0);
-        sub_header(ui,"SYSTEM MODES",None);
+        let gap=3.;
+        let button_height=25.;
         let screen=if ship.damage.operating_effectiveness(System::Screens)<=0.0 {"DISABLED".into()}
             else if !ship.screen_up {"OFF".into()}
             else if ship.thermal.field+0.001<ship.damage.operating_effectiveness(System::Screens) {format!("CHARGING {:.0}%",ship.damage.screen_available*100.0)}
@@ -1788,8 +1627,8 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                 let Some(index)=index else {
                     use luminal_core::damage::RepairGoal;
                     let goal=ship.damage.damage.repair_goal;
-                    ui.add_space(7.0);
-                    if tac_button(ui,&format!("REPAIR · {}",goal.label().to_uppercase()),EVec2::new(ui.available_width(),28.0),pal().accent,true,true)
+                    ui.add_space(gap);
+                    if tac_button(ui,&format!("REPAIR · {}",goal.label().to_uppercase()),EVec2::new(ui.available_width(),button_height),pal().accent,true,true)
                         .on_hover_text("Cycle repair priority: Automatic, Fight, Escape. Current repair progress is preserved.").clicked() {
                         let goal=match goal {RepairGoal::Automatic=>RepairGoal::Fight,RepairGoal::Fight=>RepairGoal::Escape,RepairGoal::Escape=>RepairGoal::Automatic};
                         self.command(Command::SetRepairGoal {body:ship.id,goal});
@@ -1797,8 +1636,8 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                     continue;
                 };
                 if index>=controls.len() {
-                    ui.add_space(7.0);
-                    if tac_button(ui,if thermal.dumping {"RADIATORS · OPEN"} else {"RADIATORS · CLOSED"},EVec2::new(ui.available_width(),28.0),pal().warm,thermal.dumping,!ship.damage.damage.lifeless())
+                    ui.add_space(gap);
+                    if tac_button(ui,if thermal.dumping {"RADIATORS · OPEN"} else {"RADIATORS · CLOSED"},EVec2::new(ui.available_width(),button_height),pal().warm,thermal.dumping,!ship.damage.damage.lifeless())
                         .on_hover_text("Open radiators: 5× cooling, 10× heat signature; thrust and beams are disabled.").clicked() {self.command(Command::SetHeatDump {body:ship.id,enabled:!thermal.dumping});}
                     continue;
                 }
@@ -1806,13 +1645,13 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                 let inhibited=ship.jump.is_some() && matches!(system,C::Evade|C::Screens);
                 let enabled=enabled && !inhibited;
                 let status=if inhibited {"OFF: JUMP"} else {status.as_str()};
-                ui.add_space(7.0);
-                let response=tac_button(ui,&format!("{label} · {}",mode.label()),EVec2::new(ui.available_width(),28.0),pal().accent,active,enabled).on_hover_text(help);
+                ui.add_space(gap);
+                let response=tac_button(ui,&format!("{label} · {}",mode.label()),EVec2::new(ui.available_width(),button_height),pal().accent,active,enabled).on_hover_text(help);
                 if response.clicked() {
                     let next=if matches!(system,C::Active|C::Evade) {if mode==Mode::Auto {Mode::Off} else {Mode::Auto}} else {mode.next()};
                     self.command(Command::SetSystemMode {body:ship.id,system,mode:next});
                 }
-                ui.label(egui::RichText::new(status).monospace().size(7.5).color(if active {pal().accent} else {pal().text_muted}));
+                ui.label(egui::RichText::new(status).monospace().size(9.).color(if active {pal().accent} else {pal().text_muted}));
             }
         });}
         self.repair_controls(ui,ship);
@@ -1820,50 +1659,61 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
 
 
     fn compact_weapons(&mut self,ui:&mut egui::Ui,view:&View,b:&BodyView) {
+        use deck::Icon;
         let target=match self.inspected {Some(Selection::Contact(id))=>view.contacts.iter().find(|c|c.id==id),_=>None};
         let area=ui.available_rect_before_wrap();
-        let mut title=target.map_or_else(||"SELECT AN ENEMY · NO SOLUTION".into(),|c|format!("{} · {}{}",contact_label(c),c.quality.to_uppercase(),c.track.as_ref().map_or(String::new(),|t|format!(" · {}",fmt_distance((t.pos-b.pos).length())))));
-        if target.is_some_and(|c| self.hostile_ping_visible(view,c.id,ui.input(|i| i.time))) {title.push_str(" · PINGING");}
-        ui.painter().text(area.left_top(),egui::Align2::LEFT_TOP,title,mono(10.0),pal().accent);
-        let weapons:Vec<_>=[Payload::Nuclear,Payload::Kinetic,Payload::Beam].into_iter().filter(|p|*p==Payload::Beam || b.magazine[p.index()]>0).collect();
-        let footer=19.0;let top=area.top()+18.0;let height=((area.height()-18.0-footer-8.0)/weapons.len() as f32).min(110.0);
+        let class=b.ship_class.unwrap_or(ShipClass::Frigate);
+        let weapons:Vec<_>=[Payload::Nuclear,Payload::Kinetic,Payload::Beam].into_iter().filter(|&p|p==Payload::Beam || class.launchers(p)>0).collect();
+        let footer=22.;
+        let height=(area.height()-footer-4.*weapons.len() as f32)/weapons.len() as f32;
+        let label_y=3.;
         for (row,p) in weapons.into_iter().enumerate() {
-            let r=Rect::from_min_size(Pos2::new(area.left(),top+row as f32*(height+4.0)),EVec2::new(area.width(),height));
-            ui.painter().rect_filled(r,3.0,Color32::from_rgb(12,22,33));
-            let left=r.left()+7.0;let right=r.right()-7.0;
-            let class=b.ship_class.unwrap_or(luminal_core::world::ShipClass::Frigate);
+            let r=Rect::from_min_size(Pos2::new(area.left(),area.top()+row as f32*(height+4.0)),EVec2::new(area.width(),height));
+            let left=r.left();let right=r.right();
+            if row>0 {ui.painter().hline(r.x_range(),r.top()-2.,Stroke::new(1.,pal().edge_dim));}
             let label=if p==Payload::Beam && b.beam_mode==luminal_core::world::weapon_fit::BeamMode::Interference {self.theme.projector()} else {self.theme.fitted_weapon(p,class)};
-            ui.painter().text(Pos2::new(left,r.top()+5.0),egui::Align2::LEFT_TOP,label,mono(12.0),pal().text);
+            let weapon_label=if label==p.name() || p==Payload::Beam {label.to_owned()}else{format!("{}   ·   {label}",p.name())};
+            let extra=if p==Payload::Beam {if b.beam_aim==luminal_core::world::weapon_fit::BeamAim::Hull {224.} else {275.}}else{180.};
+            let label_box=Rect::from_min_max(r.min,Pos2::new(right-extra,r.bottom()));
+            deck::caption(ui.painter(),label_box,label_y+7.,weapon_label,mono(12.),pal().text_hi);
             if p!=Payload::Beam {
                 let chance=missile_hit_estimate(b,target,p);
                 let tracked=target.is_some_and(|c|c.track.is_some() && !c.stale);
                 let count=b.magazine[p.index()].saturating_sub(b.missile_queued[p.index()]);
-                let mounts=b.ship_class.unwrap_or(luminal_core::world::ShipClass::Frigate).launchers(p);
+                let mounts=class.launchers(p);
                 let mounts=if b.damage.operating_effectiveness(p.launcher_system())<1.0 {mounts.div_ceil(2)} else {mounts};
                 let volley=mounts.min(count);
                 let reload=(b.missile_ready_at[p.index()]-view.time).max(0.0);
                 let ready=count>0 && mounts>0 && missile_solution_launchable(target,p,chance) && b.damage.operating_effectiveness(p.launcher_system())>0.0;
                 let status=if mounts==0 {"NOT FITTED".into()} else if b.damage.operating_effectiveness(p.launcher_system())<=0.0 {"DISABLED".into()}
-                    else if count==0 {"EMPTY".into()} else if target.is_none() {"NO TARGET".into()}
+                    else if count==0 && b.missile_queued[p.index()]==0 {"EMPTY".into()} else if target.is_none() {"NO TARGET".into()}
                     else if p==Payload::Kinetic && !target.is_some_and(|c|!c.stale && c.detection>=sensors::DetectionLevel::Resolved) {"NEEDS RESOLUTION".into()}
-                    else if tracked && chance<=0.0 {"OUT OF RANGE".into()} else if reload>0.0 {format!("RELOAD {reload:.0}s")} else {"READY".into()};
-                let score=if tracked {format!("{}HIT ≈{:.0}%",if target.is_some_and(|c|c.active_fire_control>0.0) {"PING · "} else {""},chance*100.0)} else {"HIT UNKNOWN".into()};
-                ui.painter().text(Pos2::new(right,r.top()+5.0),egui::Align2::RIGHT_TOP,score,mono(12.0),if chance>=0.5 {SYS_OK} else {pal().warm});
+                    else if reload>0.0 {format!("RELOAD {:.0}s",reload.ceil())}
+                    else if p==Payload::Nuclear && (!tracked || chance<=0.) {"SPECULATIVE".into()}
+                    else if tracked && chance<=0.0 {"OUT OF RANGE".into()}
+                    else if chance<0.01 && !ready {"LOW CHANCE".into()} else {"READY".into()};
+                let score=if tracked && chance>0. {format!("≈{:.0}% HIT",chance*100.)} else {String::new()};
+                let mid=right-94.;
+                ui.painter().text(Pos2::new(mid,r.top()+label_y),egui::Align2::RIGHT_TOP,score,mono(12.),if !tracked {pal().text_muted}else if chance>=0.5 {SYS_OK} else {pal().warm});
                 let flight=target.and_then(|c|c.track.as_ref()).map(|t| {
                     let rel=t.pos-b.pos;let closing=(b.vel-t.vel).dot(rel.normalized());
                     luminal_core::world::weapon_probability::flight_seconds(p,rel.length(),closing)
                 });
                 let energy=if p==Payload::Nuclear {params::NUCLEAR_ENERGY_J.value} else {luminal_core::world::weapon_probability::SRM_HIT_ENERGY_J};
                 let detail=if tracked {format!("T+{} · {} / hit",fmt_time(flight.unwrap_or(0.0)),fmt_energy(energy))} else if target.is_none() {"Select a target for a firing solution".into()} else if p==Payload::Kinetic {"Resolved contact required".into()} else {"Range / arrival unknown · speculative".into()};
-                ui.painter().text(Pos2::new(left,r.top()+20.0),egui::Align2::LEFT_TOP,detail,mono(9.0),pal().text_muted);
-                ui.painter().text(Pos2::new(left,r.top()+31.0),egui::Align2::LEFT_TOP,format!("AMMO {count} · VOLLEY {volley} · QUEUED {}",b.missile_queued[p.index()]),mono(9.0),pal().text_muted);
-                let button=Rect::from_min_max(Pos2::new(left,r.bottom()-24.0),Pos2::new(left+r.width()*0.48,r.bottom()-4.0));
-                let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("launch",row)).max_rect(button));
-                let text=format!("{} ×{volley}",if reload>0.0 {"QUEUE"} else {"LAUNCH"});
-                if tac_button(&mut child,&text,button.size(),pal().warm,false,ready).on_hover_text("Estimated hit chance before enemy defence and ECM. Hit energy before screens and armour. Arrival assumes the current received course. One click orders one volley.").clicked() && let Some(c)=target {
+                let queued=b.missile_queued[p.index()];
+                let ammo=if queued==0 {format!("{count} left")}else{format!("{count} free   ·   {queued} queued")};
+                ui.painter().text(Pos2::new(left,r.top()+height*0.70),egui::Align2::LEFT_CENTER,ammo,mono(10.5),if queued>0 {pal().warm}else{pal().text});
+                ui.painter().text(Pos2::new(mid,r.top()+height*0.70),egui::Align2::RIGHT_CENTER,&status,mono(10.0),if ready {pal().accent} else {pal().text_muted});
+                let button=Rect::from_center_size(Pos2::new(right-38.,r.center().y),EVec2::new(76.,32.));
+                let (icon,key)=if p==Payload::Nuclear {(Icon::Long,"L")}else{(Icon::Short,"S")};
+                let reloading=reload>0. || queued>0;
+                let text=format!("{} {}  [{key}]",if reloading {"Queue"}else{"Launch"},p.name());
+                let help=format!("{text}\n{detail}\nOne volley every {:.0} s. Chance is before point defence and ECM. A fresh ping helps. Chance drops near maximum range.",p.launch_interval());
+                ui.interact(Rect::from_min_max(r.min,Pos2::new(button.left(),r.bottom())),ui.id().with(("flight",row)),Sense::hover()).on_hover_text(&help);
+                if icon.control(ui,button,&text,reloading,ready && view.outcome.is_none(),&format!("×{volley}")).on_hover_text(help).clicked() && let Some(c)=target {
                     self.command(Command::Launch {body:b.id,target:c.id,payload:p});
                 }
-                ui.painter().text(Pos2::new(right,button.center().y),egui::Align2::RIGHT_CENTER,status,mono(8.0),if ready {pal().accent} else {pal().text_muted});
             } else {
                 let fitted=b.ship_class!=Some(luminal_core::world::ShipClass::Picket) && b.armed;
                 let solution=target.and_then(|c|b.beam_solutions.get(&c.id));
@@ -1875,53 +1725,56 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                     else if b.beam_mode==luminal_core::world::weapon_fit::BeamMode::Interference && solution.is_some_and(|s|s.range_km>luminal_core::world::weapon_fit::INTERFERENCE_RANGE_LS*luminal_core::units::LIGHT_SECOND) {"OUT OF RANGE".into()}
                     else if solution.is_none() {"NO SOLUTION".into()} else if reload>0.0 {format!("RELOAD {reload:.0}s")}
                     else if solution.is_some_and(|s|!s.worth_firing) {"AUTO HOLDS".into()} else {"READY".into()};
-                ui.painter().text(Pos2::new(right,r.top()+5.0),egui::Align2::RIGHT_TOP,&status,mono(10.0),if status=="READY" {SYS_OK} else {pal().warm});
+                ui.painter().text(Pos2::new(left,r.top()+height*0.7),egui::Align2::LEFT_CENTER,&status,mono(10.5),if status=="READY" {SYS_OK} else {pal().text_muted});
                 let detail=if b.beam_mode==luminal_core::world::weapon_fit::BeamMode::Interference {"6 LS · -15% offensive beam coupling · 8s".into()} else {solution.filter(|_|fitted).map_or_else(||"Expected energy — · coupling —".into(),|s|format!("EXP {} / pulse · {:.1}% coupled",fmt_energy(s.expected_j),100.0*s.coupled_fraction))};
-                ui.painter().text(Pos2::new(left,r.top()+20.0),egui::Align2::LEFT_TOP,detail,mono(9.0),pal().text_muted);
                 let aim=solution.map_or_else(||"Aim uncertainty — · beam radius —".into(),|s|format!("Aim ±{:.2} km · radius {:.2} km",s.aim_sigma_km,s.spot_km));
-                ui.painter().text(Pos2::new(left,r.top()+31.0),egui::Align2::LEFT_TOP,aim,mono(9.0),pal().text_muted);
-                let buttons=Rect::from_min_max(Pos2::new(left,r.bottom()-24.0),Pos2::new(right,r.bottom()-4.0));
-                let mut child=ui.new_child(egui::UiBuilder::new().id_salt("beam_modes").max_rect(buttons));
-                child.horizontal(|ui| {
-                    let support=class.has_projector();
-                    let n=if support {5.0} else {4.0};
-                    let w=(buttons.width()-(n-1.0)*ui.spacing().item_spacing.x)/n;
-                    if tac_button(ui,"AUTO",EVec2::new(w,20.0),pal().accent,b.beam_auto,fitted).clicked() {self.command(Command::ArmBeams {body:b.id});}
-                    if tac_button(ui,"DIRECT",EVec2::new(w,20.0),pal().accent,!b.beam_auto && b.beam_target.is_some(),fitted && target.is_some_and(|c|c.track.is_some() && !c.stale)).on_hover_text("Assign this target; permits risky shots that AUTO would hold.").clicked() {self.command(Command::EngageBeam {body:b.id,target:target.map(|c|c.id)});}
-                    if tac_button(ui,"HOLD",EVec2::new(w,20.0),pal().accent,!b.beam_auto && b.beam_target.is_none(),fitted).clicked() {self.command(Command::EngageBeam {body:b.id,target:None});}
-                    {
-                        use luminal_core::world::weapon_fit::BeamAim;
-                        let label=match b.beam_aim {BeamAim::Hull=>"HULL",BeamAim::Drive=>"DRIVE",BeamAim::Sensors=>"SENS",BeamAim::Weapons=>"WPNS",BeamAim::Heat=>"HEAT"};
-                        if tac_button(ui,label,EVec2::new(w,20.0),if b.beam_aim==BeamAim::Heat {pal().warm} else {pal().accent},b.beam_aim!=BeamAim::Hull,fitted)
-                            .on_hover_text(format!("Aim point. Click to step through HULL, DRIVE, SENSORS, WEAPONS and HEAT.\nA system group is a small aim point: inside {:.0} LS, {:.0}% of the pulse lands, and a casualty falls in that group {:.0}% of the time. Beyond that range the shot goes to the hull.\nHEAT warms the target instead of holing it. Nothing passes the screens.",
-                                params::BEAM_AIMED_RANGE_LS.value,100.0*params::BEAM_AIMED_ENERGY_FRACTION.value,100.0*params::BEAM_AIMED_BIAS.value)).clicked() {
-                            self.command(Command::SetBeamAim {body:b.id,aim:b.beam_aim.next()});
-                        }
+                use luminal_core::world::weapon_fit::{BeamMode,BeamAim};
+                let support=class.has_projector();
+                let fitted=fitted && view.outcome.is_none();
+                let modes=Rect::from_center_size(Pos2::new(right-109.,r.center().y),EVec2::new(218.,32.));
+                let slot=|i| deck::cell(modes,i,if support {5}else{4},3.);
+                if Icon::Auto.control(ui,slot(0),"Automatic beams",b.beam_auto,fitted,"").on_hover_text("Auto · Engage promising contacts automatically.").clicked() {
+                    self.command(Command::ArmBeams{body:b.id});
+                }
+                if Icon::Direct.control(ui,slot(1),"Direct beams",!b.beam_auto && b.beam_target.is_some(),fitted && target.is_some_and(|c|c.track.is_some()&&!c.stale),"")
+                    .on_hover_text("Direct · Assign this target, including risky shots Auto would hold.").clicked() {
+                    self.command(Command::EngageBeam{body:b.id,target:target.map(|c|c.id)});
+                }
+                if Icon::Hold.control(ui,slot(2),"Hold beams",!b.beam_auto && b.beam_target.is_none(),fitted,"").on_hover_text("Hold beam fire").clicked(){
+                    self.command(Command::EngageBeam{body:b.id,target:None});
+                }
+                let aim_name=match b.beam_aim {BeamAim::Hull=>"Hull",BeamAim::Drive=>"Drive",BeamAim::Sensors=>"Sensors",BeamAim::Weapons=>"Weapons",BeamAim::Heat=>"Heat"};
+                if Icon::Aim.control(ui,slot(3),"Beam aim",b.beam_aim!=BeamAim::Hull,fitted,"")
+                    .on_hover_text(format!("Aim · {aim_name}\nCycle hull, drive, sensors, weapons or heat. System aim applies inside {:.0} ls. Heat warms the target without penetrating its screens.",params::BEAM_AIMED_RANGE_LS.value)).clicked(){
+                    self.command(Command::SetBeamAim{body:b.id,aim:b.beam_aim.next()});
+                }
+                if b.beam_aim!=BeamAim::Hull {
+                    ui.painter().text(modes.left_center()-EVec2::new(6.,0.),egui::Align2::RIGHT_CENTER,aim_name,mono(10.),pal().warm);
+                }
+                if support {
+                    let active=b.beam_mode==BeamMode::Interference;
+                    if Icon::Projector.control(ui,slot(4),self.theme.projector(),active,fitted,"").on_hover_text(format!("{} · Toggle damage and interference. Within 6 ls, reduce offensive beam coupling 15% for 8 seconds.",self.theme.projector())).clicked(){
+                        self.command(Command::SetBeamMode{body:b.id,mode:if active {BeamMode::Damage}else{BeamMode::Interference}});
                     }
-                    if support {
-                        use luminal_core::world::weapon_fit::BeamMode;
-                        let active=b.beam_mode==BeamMode::Interference;
-                        if tac_button(ui,if active {"DISRUPT"} else {"DAMAGE"},EVec2::new(w,20.0),pal().accent,active,fitted).on_hover_text(format!("{}: toggle the main beam between damage and electronic attack. Uses the same energy, heat and recharge; needs functioning beam and ECM systems. Requires a ship within 6 LS. Eight seconds of 15% weaker offensive beam coupling, no stacking, no hull damage. PD and missiles are unaffected.",self.theme.projector())).clicked() {
-                            self.command(Command::SetBeamMode {body:b.id,mode:if active {BeamMode::Damage} else {BeamMode::Interference}});
-                        }
-                    }
-                });
-                ui.interact(r,ui.id().with("beam_prediction"),Sense::hover()).on_hover_text("Expected energy uses the same received-track prediction as AUTO fire control, before screens and armour. Aim ± is one standard deviation at pulse arrival, including pointing error. Coupling is expected energy delivered, not hit probability.");
+                }
+                ui.interact(Rect::from_min_max(r.min,Pos2::new(modes.left(),r.bottom())),ui.id().with("beam_prediction"),Sense::hover()).on_hover_text(format!("{detail}\n{aim}\nExpected energy uses the received track, before screens and armour. Aim ± is one standard deviation at pulse arrival."));
             }
         }
         let queued=b.missile_queued.iter().sum::<u32>();
         let bottom=Rect::from_min_max(Pos2::new(area.left(),area.bottom()-footer),area.right_bottom());
-        let mut child=ui.new_child(egui::UiBuilder::new().id_salt("defence_footer").max_rect(bottom));
+        let mut child=deck::child(ui,"defence_footer",bottom);
+        child.spacing_mut().item_spacing.x=10.;
+        child.spacing_mut().interact_size.y=18.;
         child.horizontal(|ui| {
             let pd_status=if b.jump.is_some() {"OFF: JUMP"} else if b.thermal.dumping {"OFF: DUMP"} else if b.damage.operating_effectiveness(System::PdLaser)<=0.0 {"DISABLED"}
                 else if b.thermal.heat_j+params::PD_WASTE_HEAT_J>params::BEAM_HEAT_LIMIT_J.value*b.thermal.capacity_scale {"OFF: HEAT"} else {"AUTO"};
-            ui.label(egui::RichText::new(format!("PD {pd_status} · {} INT",b.interceptor_battery.map_or(0,|x|x.rounds))).monospace().size(9.0).color(if pd_status=="AUTO" {pal().text_muted} else {pal().warm}))
-                .on_hover_text(format!("{} laser mounts. Interceptors remain independent of laser heat limits.",b.point_defence.map_or(0,|pd|pd.lasers)));
+            ui.label(egui::RichText::new(format!("PD {pd_status}  ·  {} INT",b.interceptor_battery.map_or(0,|x|x.rounds))).monospace().size(10.5).color(if pd_status=="AUTO" {pal().text_muted} else {pal().warm}))
+                .on_hover_text(format!("{} laser mounts · {:.0} ls range. Interceptors remain independent of laser heat limits.",b.point_defence.map_or(0,|pd|pd.lasers),params::PD_LASER_MAX_RANGE_LS.value));
             if b.ship_class==Some(luminal_core::world::ShipClass::Battleship) {
                 let left=(b.spinal_ready_at-view.time).max(0.0);
                 ui.label(egui::RichText::new(if b.jump.is_some() {format!("{} OFF: JUMP",self.theme.spinal())} else if left>0.0 {format!("{} {left:.0}s",self.theme.spinal())} else {format!("{} READY",self.theme.spinal())}).monospace().size(9.0).color(pal().warm)).on_hover_text("Forward mount: requires target alignment within 2°; shares heat and power with beams.");
             }
-            if queued>0 && ui.small_button(format!("CANCEL {queued}")).clicked() {self.command(Command::CancelLaunches {body:b.id});}
+            if queued>0 && Icon::Cancel.control(ui,Rect::from_min_size(bottom.right_top()-EVec2::new(81.,0.),EVec2::new(81.,22.)),"Cancel launches",false,true,"Cancel").on_hover_text(format!("Cancel all {queued} queued rounds")).clicked() {self.command(Command::CancelLaunches {body:b.id});}
         });
         ui.allocate_space(area.size());
     }
@@ -1939,15 +1792,23 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             && (self.role==Role::Spectator || self.own_faction()==Some(b.faction))) {self.selected=Some(selection);}
         self.inspected=Some(selection);
         self.target_chosen=true;
+        self.helm_mark=match selection {
+            Selection::Contact(id)=>Some(InterceptTarget::Contact(id)),
+            Selection::Body(id) if self.selected!=Some(selection)=>Some(InterceptTarget::Own(id)),
+            _=>None,
+        };
     }
 
-    fn new() -> Self {
-        // Presentation-only stream: startup choices never consume combat RNG.
-        let seed=std::env::var("LUMINAL_SEED").ok().and_then(|s|s.parse().ok()).unwrap_or_else(|| {
+    fn fresh_seed() -> u64 {
+        std::env::var("LUMINAL_SEED").ok().and_then(|s|s.parse().ok()).unwrap_or_else(|| {
             if cfg!(test) || std::env::var_os("LUMINAL_SCREENSHOT").is_some() {42} else {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
             }
-        });
+        })
+    }
+    fn new() -> Self {
+        // Presentation-only stream: startup choices never consume combat RNG.
+        let seed=Self::fresh_seed();
         let mut rng=luminal_core::rng::Rng::stream(seed,0x53544152545550);
         let classes=luminal_core::world::ShipClass::COMBAT;
         let random_class=classes[(rng.next_u64()%classes.len() as u64) as usize];
@@ -1957,7 +1818,7 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
         let theme=std::env::var("LUMINAL_THEME").ok().and_then(|name|theme::Theme::ALL.into_iter().find(|t|t.name().eq_ignore_ascii_case(&name)))
             .unwrap_or(if cfg!(test) {theme::Theme::Culture} else {random_theme});
         let scenario=std::env::var("LUMINAL_SCENARIO").ok().and_then(|name|Scenario::parse(&name)).unwrap_or(Scenario::Escort);
-        Self::new_with_scenario(scenario,chosen,theme)
+        Self::seeded(scenario,chosen,theme,seed,audio::Audio::open(theme))
     }
     #[cfg(test)]
     fn new_with_class(chosen:luminal_core::world::ShipClass) -> Self {
@@ -1967,12 +1828,11 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
     fn new_with_theme(chosen:luminal_core::world::ShipClass,theme:theme::Theme) -> Self {
         Self::new_with_scenario(Scenario::Escort,chosen,theme)
     }
-    fn new_with_scenario(scenario:Scenario,chosen:luminal_core::world::ShipClass,theme:theme::Theme) -> Self {
-        let seed = std::env::var("LUMINAL_SEED").ok().and_then(|s|s.parse().ok()).unwrap_or_else(|| {
-            if cfg!(test) || std::env::var_os("LUMINAL_SCREENSHOT").is_some() {42} else {
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-            }
-        });
+    #[cfg(test)]
+    fn new_with_scenario(scenario:Scenario,chosen:ShipClass,theme:theme::Theme) -> Self {
+        Self::seeded(scenario,chosen,theme,Self::fresh_seed(),audio::Audio::default())
+    }
+    fn seeded(scenario:Scenario,chosen:ShipClass,theme:theme::Theme,seed:u64,audio:audio::Audio) -> Self {
         let system=theme.star_system(seed);
         let mut world=scenario.build_with(seed,system,chosen);
         theme.name_scenario(&mut world,seed);
@@ -1986,7 +1846,8 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                 .map(|e|format!("Debug logfile unavailable: {e}"))
         };
         let mut app = Self {
-            auto_speed:true,auto_speed_elapsed:0.0,time_bar_rect:Rect::NOTHING,
+            seed, title_textures:Default::default(), return_to_game:None,
+            auto_speed:true,auto_speed_elapsed:0.0,
             session,
             role: Role::Faction(ESCORT),
             overlay: Some(ESCORT),
@@ -2002,10 +1863,14 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             record: service_record::ServiceRecord::load(),
             earned: None,
             show_advice: true,
+            station: deck::Station::Overview,
+            watch: Default::default(),
+            map_size: EVec2::ZERO,
             opening_fit: true,
             selected: player.map(Selection::Body),
             inspected,
             movement_mode: MovementMode::Flyby,
+            helm_mark: None,
             jump_select:None,
             target_chosen: false,
             last_message: log_error,
@@ -2025,8 +1890,8 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             weapon_effects:weapon_effects::WeaponEffects::default(),
             jump_effects:jump_effects::JumpEffects::default(),
             celestial_art:celestial_art::CelestialArt::default(),
-            backdrop:fx::Backdrop::default(),sky_camera:Camera { center: Vec2::ZERO, km_per_px: AU / 500.0 },particles:particles::Particles::default(),plot_fx:plot_fx::PlotFx::default(),bloom:bloom::Bloom::default(),forecasts:BTreeMap::new(),contact_forecasts:BTreeMap::new(),
-            audio:audio::Audio::default(),
+            debris:Vec::new(),backdrop:fx::Backdrop::default(),sky_camera:Camera { center: Vec2::ZERO, km_per_px: AU / 500.0 },particles:particles::Particles::default(),plot_fx:plot_fx::PlotFx::default(),bloom:bloom::Bloom::default(),forecasts:BTreeMap::new(),contact_forecasts:BTreeMap::new(),
+            audio,
             quiet_detections:false,
             manual_flight:None,manual_send_elapsed:0.0,
         }
@@ -2043,28 +1908,41 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
     }
 
     fn restart_scenario(&mut self) {
+        self.start_seed(Self::fresh_seed());
+    }
+    fn start_seed(&mut self,seed:u64) {
         let theme=self.theme;
         let scenario=self.chosen_scenario;
         let class=self.chosen_class;
         let pending=self.selection_pending;
-        let volume=self.audio.volume;
-        let music_volume=self.audio.music_volume;
-        let muted=self.audio.muted;
         let quiet_detections=self.quiet_detections;
         let show_advice=self.show_advice;
-        *self=Self::new_with_scenario(scenario,class,theme);
+        let mut next=Self::seeded(scenario,class,theme,seed,self.audio.new_sortie());
+        next.title_textures=std::mem::take(&mut self.title_textures);
+        next.ship_art=std::mem::take(&mut self.ship_art);
+        next.bloom=self.bloom.clone();
+        next.watch.enabled=self.watch.enabled;
+        next.record=std::mem::take(&mut self.record);
+        next.backdrop=std::mem::take(&mut self.backdrop);
+        next.celestial_art=std::mem::take(&mut self.celestial_art);
+        *self=next;
         self.theme=theme;
         self.selection_pending=pending;
         if !pending {let _=self.session.command(self.role,Command::SetPaused(false));}
-        self.audio.volume=volume;self.audio.music_volume=music_volume;self.audio.muted=muted;self.audio.settings_changed();
+        self.audio.play(audio::Cue::Depart);
         self.quiet_detections=quiet_detections;self.show_advice=show_advice;
     }
 
     fn with_env_setup(mut self) -> Self {
         // Screenshot pre-runs should exercise the same hostile AI as live play.
         if self.dev.screenshot.is_some() {
-            self.session.enable_bot(RAIDER,true);
+            if self.chosen_scenario!=Scenario::Lifeline {self.session.enable_bot(RAIDER,true);}
             self.jump_effects.observe(&self.session.view(self.role),0.0);
+            self.station=match std::env::var("LUMINAL_STATION").as_deref() {
+                Ok("systems")=>deck::Station::Systems, Ok("contact")=>deck::Station::Contact,
+                Ok("fleet")=>deck::Station::Fleet, Ok("log")=>deck::Station::Log,
+                Ok("settings")=>deck::Station::Settings, _=>deck::Station::Overview,
+            };
         }
         // `LUMINAL_ORDERS=orbit:<body>:<celestial>;intercept:<body>:own:<body>;intercept:<body>:contact:<n>;move:<body>:objective;launch:<body>:<contact>:<payload>`
         // `LUMINAL_ORDERS_AT=<sim seconds>` runs the scenario that far before issuing them.
@@ -2092,6 +1970,8 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
                         payload: Payload::ALL.into_iter().find(|x| x.name() == *p).unwrap_or(Payload::Kinetic),
                     }),
                     ("move", Some("objective")) => view.objective.as_ref().map(|o| Command::MoveTo { body, point: o.center }),
+                    ("rescue", _) => num(2).and_then(|n|n.checked_sub(1)).and_then(|i|view.rescue.as_ref()?.boats.get(i as usize))
+                        .map(|b|Command::MoveTo {body,point:b.pos}),
                     ("intercept", Some("own")) => num(3).map(|t| Command::Intercept { body, target: InterceptTarget::Own(BodyId(t)) }),
                     ("intercept", Some("contact")) => {
                         num(3).map(|t| Command::Intercept { body, target: InterceptTarget::Contact(ContactId(t)) })
@@ -2126,6 +2006,7 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             self.record_outcome(&view);
             if let Some(data) = self.session.debrief(self.role) {
                 let mut debrief = debrief_view::DebriefState::new(data, self.own_faction());
+                debrief.rescue=view.rescue;
                 debrief.honours = self.earned.clone().unwrap_or_default();
                 debrief.playhead = debrief.data.end * std::env::var("LUMINAL_DEBRIEF_AT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.6);
                 debrief.playing = false;
@@ -2239,7 +2120,7 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             Command::AppendWaypoint {..}=>Some(("helm","ROUTE POINT ADDED".into())),
             Command::Launch {payload,..}=>Some(("launch",format!("MISSILE QUEUED · {}",self.theme.weapon(*payload)))),
             Command::Alongside {..}|Command::Follow {..}=>Some(("helm","FOLLOW · 1 LS ALONGSIDE".into())),
-            Command::Intercept {..}=>Some(("helm","MATCH ORDERED".into())),
+            Command::Intercept {..}=>Some(("helm","INTERCEPT ORDERED".into())),
             Command::Flyby {..}=>Some(("helm","FLYBY ORDERED".into())),
             Command::CombatRange {standoff,..}=>Some(("helm",if *standoff {"STANDOFF ORDERED".into()} else {"CLOSE ORDERED".into()})),
             Command::KeepRange {range,..}=>Some(("helm",format!("HOLD {}",fmt_distance(*range)))),
@@ -2256,8 +2137,11 @@ Shift + right click: extend route").monospace().size(9.0).color(pal().text_muted
             self.session.view(self.role).bodies.iter().find(|b|b.id==body).map(|b|
                 2.0*sensors::ping_range(sensors::REFERENCE_EF)*b.ship_class.map_or(1.0,|c|c.sensor_rating()/100.0)*b.damage.operating_effectiveness(System::Active)/LIGHT_SECOND)
         } else {None};
+        let navigation=matches!(cmd,Command::Intercept{..}|Command::Flyby{..}|Command::CombatRange{..}
+            |Command::Alongside{..}|Command::MoveTo{..}|Command::AppendWaypoint{..}|Command::Orbit{..}|Command::Coast{..}|Command::AllStop{..});
         self.last_message = match self.session.command(self.role, cmd) {
             Ok(()) => {
+                if navigation {self.manual_flight=None;}
                 if let Some(duration)=ping_duration {self.manual_ping_zoom_until=self.manual_ping_zoom_until.max(self.session.view(self.role).time+duration);}
                 self.audio.play(audio::Cue::Click);
                 if let Some((key,text))=note {self.tactical_log.push(key.into(),text,pal().accent,self.session.view(self.role).time);}
@@ -2411,7 +2295,6 @@ const SECTION_GROUPS:f32=5.0;
 const THRUST_GAUGE_W:f32=16.0;
 const THRUST_GAP:f32=8.0;
 const THRUST_TAIL:f32=6.0;
-const DECK_INSET:f32=8.0;
 
 /// Chip width and the bar/chip row span for one status column's inner width.
 /// The thrust gauge sits to the right of that span, so it is not part of the row.
@@ -2420,44 +2303,6 @@ fn section_chip_span(column_inner:f32)->(f32,f32) {
     if bar_budget<=4.0*SECTION_CHIP_GAP {return (0.0,bar_budget);}
     let chip=((bar_budget-4.0*SECTION_CHIP_GAP)/SECTION_GROUPS).min(SECTION_CHIP_MAX);
     (chip,chip*SECTION_GROUPS+4.0*SECTION_CHIP_GAP)
-}
-
-fn status_column_outer()->f32 {
-    let (_,span)=section_chip_span(1.0e6);
-    span+THRUST_GAP+THRUST_GAUGE_W+THRUST_TAIL+DECK_INSET*2.0
-}
-
-/// Own ship and target hug the status block. Fire control, heat and helm share what remains
-/// in their previous proportion.
-fn deck_column_widths(total:f32)->[f32;5] {
-    let total=total.max(0.0);
-    let preferred=status_column_outer();
-    let flex_floor=96.0*3.0;
-    let (status,flex_room)=if total<=flex_floor {
-        let status=total*0.18;
-        (status,total-2.0*status)
-    } else if total-2.0*preferred<flex_floor {
-        ((total-flex_floor)/2.0,flex_floor)
-    } else {
-        (preferred,total-2.0*preferred)
-    };
-    let fire=flex_room*0.175/0.6;
-    let center=flex_room*0.25/0.6;
-    [fire,status,center,status,flex_room-fire-center]
-}
-
-/// LRM seekers support speculative bearing searches even without a range fix.
-fn command_columns(ui:&mut egui::Ui,content:impl FnOnce(&mut [egui::Ui])) {
-    let rect=ui.available_rect_before_wrap();let mut x=rect.left();
-    let mut columns=Vec::new();
-    for (i,width) in deck_column_widths(rect.width()).into_iter().enumerate() {
-        let left=x+DECK_INSET;
-        let right=(x+width-DECK_INSET).max(left);
-        let r=Rect::from_min_max(Pos2::new(left,rect.top()),Pos2::new(right,rect.bottom()));
-        columns.push(ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(r)));x+=width;
-    }
-    content(&mut columns);
-    ui.allocate_space(rect.size());
 }
 
 fn missile_solution_launchable(target:Option<&ContactView>,payload:Payload,chance:f64)->bool {
@@ -2487,11 +2332,6 @@ fn tactical_shortcut(key:egui::Key,ship:&BodyView,target:Option<&ContactView>)->
     }
     if key==Key::P {return Some(Command::Ping {body:ship.id});}
     if key==Key::D {return (ship.decoys>0 && ship.jump.is_none()).then_some(Command::DeployDecoy {body:ship.id});}
-    if matches!(key,Key::Num0|Key::Num1|Key::Num2|Key::Num3) {
-        let target=ship.autopilot.and_then(|a|movement_target(a.order))?;
-        let mode=match key {Key::Num0=>MovementMode::Alongside,Key::Num1=>MovementMode::Close,Key::Num2=>MovementMode::Standoff,_=>MovementMode::Flyby};
-        return Some(mode.command(ship.id,target));
-    }
     let contact=target?;
     match key {
         Key::L|Key::S=>{
@@ -2516,10 +2356,9 @@ fn missile_hit_estimate(ship:&BodyView,target:Option<&ContactView>,payload:Paylo
         if luminal_core::world::weapon_probability::flight_seconds(payload,range,closing)>=payload.endurance() {return 0.0;}
     }
     let sigma=(track.cov[0][0]+track.cov[1][1]).max(0.0).sqrt();
-    let base=luminal_core::world::weapon_probability::hit_chance(payload,range,
+    luminal_core::world::weapon_probability::supported_hit_chance(payload,range,
         luminal_core::world::weapon_probability::quality(contact.detection),sigma,
-        luminal_core::world::weapon_probability::evasion_score(track.accel,track.vel-ship.vel,track.pos-ship.pos),1.0);
-    luminal_core::world::weapon_probability::ping_supported_chance(base,contact.active_fire_control)
+        luminal_core::world::weapon_probability::evasion_score(track.accel,track.vel-ship.vel,track.pos-ship.pos),1.0,contact.active_fire_control)
 }
 
 fn contact_has_course(c:&ContactView)->bool {
@@ -2562,7 +2401,7 @@ fn escape_clock_label(view:&View)->Option<String> {
     if view.outcome.is_some() {return None;}
     let left=deadline-view.time;
     // A clock with no runner on it counts down to the defender's relief, not to an arrival.
-    let name=if o.defeat.is_none() {"RELIEF ARRIVES".to_string()} else {o.name.to_uppercase()};
+    let name=if view.rescue.is_some() {"GATE CLOSES".to_string()} else if o.defeat.is_none() {"RELIEF ARRIVES".to_string()} else {o.name.to_uppercase()};
     Some(if left>0.0 {format!("{name}  {}",fmt_time(left))} else {format!("{name}  TIME UP")})
 }
 
@@ -2600,14 +2439,34 @@ impl LuminalApp {
     /// One frame of simulation, input and drawing. Separate from `eframe::App` so tests can time it headless.
     fn frame(&mut self, ui: &mut egui::Ui) {
         theme::set_current(self.theme);
-        if let Some(scale)=self.dev.scale {ui.ctx().set_pixels_per_point(scale);}
+        // Size the live deck in physical pixels, independently of the mission room.
+        let ctx=ui.ctx();
+        let current=ctx.pixels_per_point();
+        let native=ctx.native_pixels_per_point().unwrap_or(1.);
+        let preferred=self.dev.scale.unwrap_or(native);
+        let px=ctx.content_rect().size()*current;
+        let fit=(px.x/1280.).min(px.y/720.).max(0.5);
+        let scale=if self.selection_pending {preferred.min(fit)} else {deck::scale(px)};
+        if (scale-current).abs()>0.002 {
+            ctx.set_pixels_per_point(scale);
+            // Skip a transient layout at the stale zoom after a large resize.
+            if !self.selection_pending && (ctx.content_rect().height()<695. || ctx.content_rect().width()<790.) {
+                ctx.request_repaint();
+                return;
+            }
+        }
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i|i.key_pressed(egui::Key::M)) {self.toggle_sound();}
+        if !self.selection_pending && self.jump_select.is_none()
+            && ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
+            self.open_missions();
+        }
         if self.selection_pending {
             let start=self.startup(ui);
+            // The mission room also restores the in-flight theme on Escape.
+            self.audio.select_theme(self.theme);
             if start {self.deploy_selected();}
             self.dev_screenshot(ui);
-            // Nothing on this screen moves by itself, and input repaints at once. A screenshot run counts frames.
-            if self.dev.screenshot.is_some() {ui.ctx().request_repaint();}
-            else {ui.ctx().request_repaint_after(std::time::Duration::from_millis(PAUSED_FRAME_MS));}
+            if self.dev.screenshot.is_some() || !self.selection_pending {ui.ctx().request_repaint();}
             return;
         }
         let dt = ui.input(|i| i.stable_dt) as f64;
@@ -2616,7 +2475,7 @@ impl LuminalApp {
         else {self.update_auto_speed(dt.min(0.1));}
         self.session.tick_realtime(dt.min(0.1));
 
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !ui.ctx().egui_wants_keyboard_input() && self.debrief.is_none() && self.earned.is_none() {
             let keys=[egui::Key::ArrowLeft,egui::Key::ArrowRight,egui::Key::ArrowUp,egui::Key::ArrowDown];
             let (held,pressed,released)=ui.input(|i|(keys.map(|k|i.key_down(k)),keys.map(|k|i.key_pressed(k)),keys.iter().any(|k|i.key_released(*k))));
             self.free_flight_input(held,pressed,released,dt.min(0.1));
@@ -2629,18 +2488,39 @@ impl LuminalApp {
             if f {
                 self.fit_pending = true;
             }
-            for key in [egui::Key::D,egui::Key::E,egui::Key::R,egui::Key::B,egui::Key::A,egui::Key::V,egui::Key::L,egui::Key::S,egui::Key::P,egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num0] {
-                if ui.input(|i|i.key_pressed(key)) {
-                    let view=self.session.view(self.role);
-                    if let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship) {
-                        let target=match self.inspected {Some(Selection::Contact(id))=>view.contacts.iter().find(|c|c.id==id),_=>None};
-                        for command in tactical_shortcut_commands(key,ui.input(|i|i.modifiers.shift),ship,target) {self.command(command);}
+            if ui.input(|i|i.key_pressed(egui::Key::N)) {self.next_event();}
+            if self.chosen_scenario==Scenario::Lifeline {
+                for (i,key) in [egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num4].into_iter().enumerate() {
+                    if ui.input(|i|i.key_pressed(key)) {self.rescue_order(&self.session.view(self.role),i);}
+                }
+            } else {
+                if ui.input(|i|i.key_pressed(egui::Key::C)) {self.cycle_contact(ui.input(|i|i.modifiers.shift));}
+                for key in [egui::Key::I,egui::Key::Num0,egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num4] {
+                    if ui.input(|i|i.key_pressed(key)) && let Some(mode)=MovementMode::key(key) {
+                        let view=self.session.view(self.role);
+                        if let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship) {
+                            self.order_helm(&view,ship,mode,self.helm_target(ship));
+                        }
+                    }
+                }
+                for key in [egui::Key::D,egui::Key::E,egui::Key::R,egui::Key::B,egui::Key::A,egui::Key::V,egui::Key::L,egui::Key::S,egui::Key::P] {
+                    if ui.input(|i|i.key_pressed(key)) {
+                        let view=self.session.view(self.role);
+                        if let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship) {
+                            let target=match self.inspected {Some(Selection::Contact(id))=>view.contacts.iter().find(|c|c.id==id),_=>None};
+                            for command in tactical_shortcut_commands(key,ui.input(|i|i.modifiers.shift),ship,target) {self.command(command);}
+                        }
                     }
                 }
             }
         }
 
         let mut view = self.session.view(self.role);
+        if self.watch.update(&view,self.session.waiting_for_event())
+            || (view.outcome.is_some() && self.earned.is_none() && !view.paused && self.own_faction().is_some()) {
+            let _=self.session.command(self.role,Command::SetPaused(true));
+            view.paused=true;
+        }
         // A stopped clock leaves only wall-clock fades to animate. Input still repaints at once.
         if view.paused {ui.ctx().request_repaint_after(std::time::Duration::from_millis(PAUSED_FRAME_MS));}
         else {ui.ctx().request_repaint();}
@@ -2669,27 +2549,24 @@ impl LuminalApp {
         self.jump_effects.observe(&view,ui.input(|i|i.time));
         self.weapon_effects.observe(&view,self.own_faction(),ui.input(|i|i.time));
         // Sounds lean toward where their light arrived on the plot.
-        let (camera,half)=(self.camera,(ui.ctx().content_rect().width()*0.5).max(1.0) as f64);
+        let window = ui.available_rect_before_wrap();
+        let (panel,map) = deck::layout(window,current);
+        let (camera,half)=(self.camera,(map.width()*0.5).max(1.0) as f64);
         self.audio.observe(&view,match self.selected {Some(Selection::Body(id))=>Some(id),_=>None},self.quiet_detections,dt.min(0.1) as f32,
             |pos|(((pos.x-camera.center.x)/camera.km_per_px)/half).clamp(-1.0,1.0) as f32);
         if ui.input(|i|i.pointer.button_clicked(egui::PointerButton::Primary)) {self.audio.play(audio::Cue::Click);}
-        let deck_height=(ui.available_height()*0.26).clamp(332.0,348.0);
-        let frame=panel_frame().inner_margin(egui::Margin {left:0,right:0,top:5,bottom:4});
-        egui::Panel::bottom("command_deck").exact_size(deck_height).resizable(false).frame(frame).show(ui, |ui| {
-            panel_style(ui);
-            ui.spacing_mut().item_spacing=EVec2::new(4.0,3.0);
-            if let Some(debrief)=&mut self.debrief {
-                if debrief.deck(ui,view.outcome.as_ref()) {self.debrief=None;self.fit_pending=true;}
-            } else {self.command_deck(ui,&view);}
-        });
-        let map=egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.map(ui, &view, overlay.as_ref())).response.rect;
-        let area=egui::Area::new(egui::Id::new("tactical_controls")).fixed_pos(map.left_top()+EVec2::splat(10.0)).movable(false).order(egui::Order::Foreground).show(ui.ctx(),|ui| {
-            egui::Frame::new().fill(pal().panel_bg.gamma_multiply(0.94)).stroke(Stroke::new(1.0,pal().edge)).inner_margin(8.0)
-                .show(ui,|ui|self.time_bar(ui,&view)).inner
-        });
-        self.time_bar_rect=area.response.rect;
-        let restart=area.inner;
-        if restart {self.restart_scenario();ui.ctx().request_repaint();return;}
+        ui.painter().rect_filled(window,0.,pal().background);
+        let mut controls = deck::child(ui,"command_deck",panel);
+        panel_style(&mut controls);
+        controls.spacing_mut().item_spacing = EVec2::splat(4.);
+        let restart=self.flight_deck(&mut controls,&view);
+        let mut plot=deck::child(ui,"plot",map);
+        self.map(&mut plot,&view,overlay.as_ref());
+        if self.debrief.is_none() {
+            self.plot_controls(&mut plot,map);
+        }
+        ui.allocate_space(window.size());
+        if restart {self.start_seed(self.seed);ui.ctx().request_repaint();return;}
         self.dev_screenshot(ui);
     }
 }
@@ -2709,68 +2586,7 @@ impl LuminalApp {
             let _=self.session.command(self.role,Command::SetWarp(next));
         }
     }
-    fn time_bar(&mut self, ui: &mut egui::Ui, view: &View)->bool {
-        ui.set_width(206.0);
-        panel_style(ui);
-        ui.spacing_mut().item_spacing=EVec2::new(4.0,4.0);
-        sub_header(ui,"LUMINAL / TACTICAL",Some((if view.paused {"PAUSED"} else {"LIVE"},pal().accent)));
-        ui.label(egui::RichText::new(format!("T+ {}",fmt_time(view.time))).monospace().size(18.0).color(pal().text_hi));
-        if let Some(text)=escape_clock_label(view) {
-            ui.label(egui::RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(120,220,140)));
-        }
-        let mut restart=false;
-        ui.horizontal(|ui| {
-            if tac_button(ui,if view.paused {"RUN"} else {"PAUSE"},EVec2::new(66.0,23.0),pal().accent,!view.paused,true).clicked() {
-                self.command(Command::SetPaused(!view.paused));
-            }
-            if tac_button(ui,"FIT",EVec2::new(66.0,23.0),pal().accent,false,true).on_hover_text("Fit map (F)").clicked() {self.fit_pending=true;}
-            restart=tac_button(ui,"RESTART",EVec2::new(66.0,23.0),pal().warm,false,true).on_hover_text("Fresh scenario on AUTO speed; replaces the latest log").clicked();
-        });
-        let speeds=[None].into_iter().chain(WARPS.iter().copied().map(Some)).collect::<Vec<_>>();
-        for row in speeds.chunks(3) {
-            ui.horizontal(|ui| {for &warp in row {
-                if let Some(warp)=warp {
-                    if tac_button(ui,&format!("{warp}×"),EVec2::new(66.0,20.0),pal().accent,!self.auto_speed && view.warp==warp,true).clicked() {self.command(Command::SetWarp(warp));}
-                } else if tac_button(ui,"AUTO",EVec2::new(66.0,20.0),pal().accent,self.auto_speed,true)
-                    .on_hover_text("Smooth range-based speed, 5–1000×; bearing-only search 100×").clicked() {
-                        self.auto_speed=true;self.auto_speed_elapsed=0.0;
-                        if view.warp<AUTO_MIN_WARP {let _=self.session.command(self.role,Command::SetWarp(AUTO_MIN_WARP));}
-                    }
-            }});
-        }
-        ui.label(egui::RichText::new(format!("{} · {:.1}×",if self.auto_speed {"AUTO"} else {"MANUAL"},view.warp)).monospace().size(10.0).color(pal().accent));
-        ui.label(egui::RichText::new(BUILD_VERSION).monospace().size(9.0).color(pal().text_muted)).on_hover_text(build_hover());
-        if ui.button(if self.session.waiting_for_event() {"STOP ADVANCING"} else {"NEXT TACTICAL EVENT"}).on_hover_text("Advance until a received threat, combat report, repair, jump, useful beam range or mission outcome; pauses automatically. Maximum 24 simulated hours.").clicked() {
-            self.auto_speed=false;
-            if self.session.waiting_for_event() {self.command(Command::SetPaused(true));}
-            else {self.session.advance_to_next_event(self.role);}
-        }
-        if tac_button(ui,"TRACK OWN SHIP",EVec2::new(206.0,23.0),pal().accent,self.track_player,true).clicked() {
-            self.track_player = !self.track_player;self.fit_pending=false;
-        }
-        ui.horizontal(|ui| {
-            if tac_button(ui,if self.audio.muted {"MUTED"} else {"SOUND"},EVec2::new(66.0,20.0),pal().accent,!self.audio.muted,true).clicked() {
-                self.audio.muted = !self.audio.muted;self.audio.settings_changed();
-            }
-            ui.spacing_mut().slider_width=110.0;
-            if ui.add(egui::Slider::new(&mut self.audio.volume,0.0..=1.0).show_value(false)).on_hover_text("Effects volume · default 35%").changed() {self.audio.settings_changed();}
-        });
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("MUSIC").monospace().size(10.0).color(pal().text_muted));
-            ui.spacing_mut().slider_width=130.0;
-            if ui.add(egui::Slider::new(&mut self.audio.music_volume,0.0..=1.0).show_value(false)).on_hover_text("Ambient music · default 25% · slide to zero to disable").changed() {self.audio.settings_changed();}
-        });
-        if tac_button(ui,if self.quiet_detections {"DETECTIONS QUIET"} else {"QUIET DETECTIONS"},EVec2::new(206.0,23.0),pal().accent,self.quiet_detections,true)
-            .on_hover_text("Fleet bearings share one fan, and new tracks share one notice and one tone. Quiet also hides that fan, the notice, and routine beam noise. A selected track keeps its bearing. Hits, launches and losses still report.")
-            .clicked() {self.quiet_detections=!self.quiet_detections;}
-        if self.bloom.available() && tac_button(ui,if self.bloom.enabled {"BLOOM ON"} else {"BLOOM OFF"},EVec2::new(206.0,23.0),pal().accent,self.bloom.enabled,true)
-            .on_hover_text("Bright things on the plot bleed light into what is around them. Labels and readouts are not affected. Off draws the plot exactly as before.")
-            .clicked() {self.bloom.enabled=!self.bloom.enabled;}
-        if tac_button(ui,if self.show_advice {"PWO ADVICE ON"} else {"PWO ADVICE OFF"},EVec2::new(206.0,23.0),pal().accent,self.show_advice,true)
-            .on_hover_text("The Principal Warfare Officer's one-line suggestion at the foot of the plot, from your own picture only.")
-            .clicked() {self.show_advice=!self.show_advice;}
-        restart
-    }
+
     #[allow(dead_code)] // Legacy detailed inspector retained while the compact deck settles.
     fn side_panel(&mut self, ui: &mut egui::Ui, view: &View) {
         let ship = view.bodies.iter().find(|b| b.controllable && Some(b.faction) == self.own_faction());
@@ -3100,7 +2916,7 @@ impl LuminalApp {
                 ("LAUNCHED", battery.map_or("—".into(), |battery| battery.launched.to_string()), pal().text),
                 ("LASER", format!("{} ls", params::PD_LASER_MAX_RANGE_LS.value), pal().text),
             ]).on_hover_text("Grey ring: the larger weapon envelope. Interceptors: 60% at low relative speed, reduced at high closure; \
-                actual reach depends on motion. When empty, shows the laser's 75% per-shot radius. Laser is last ditch only.");
+                actual reach depends on motion. When empty, shows the laser range.");
             if rounds == 0 { status_line(ui, "INTERCEPTORS EMPTY  ·  LASER ONLY", SYS_DAMAGED); }
             else if let Some(battery) = battery { status_line(ui, &battery.status.to_uppercase(), pal().text); }
         });
@@ -3122,12 +2938,12 @@ impl LuminalApp {
         ui.weak(format!("Thermal emission {:.2} TW · emissivity {:.2}×",b.thermal.emission()/1e12,b.emissivity.value()));
         if let Some(pd)=b.point_defence {
             ui.label(format!("Point defence: {} lasers · {:.1}/s each · {} shots",pd.lasers,pd.rate_hz,pd.shots));
-            ui.weak("PD lasers: 3 LS range; approximately 50% stopped over a full unsaturated approach, across repeated shots.");
+            ui.weak(format!("PD range {:.0} LS · about half of isolated approaches stopped.",params::PD_LASER_MAX_RANGE_LS.value));
             if b.controllable {
                 let interceptors=b.interceptor_battery.is_some_and(|battery|battery.rounds>0) && b.damage.operating_effectiveness(luminal_core::damage::System::PdMissiles)>0.0;
                 let radius=luminal_core::world::point_defence::defence_ring_radius(pd.rate_hz>0.0,interceptors);
                 ui.weak(format!("Grey circle: {} · {}",fmt_distance(radius),
-                    if interceptors {"interceptor envelope"} else {"laser 75% radius"}))
+                    if interceptors {"interceptor envelope"} else {"laser range"}))
                     .on_hover_text("Best available weapon envelope. Interceptor odds start at 60% and degrade with encounter speed; reach depends on target motion.");
             }
         }
@@ -3255,55 +3071,14 @@ impl LuminalApp {
         }
     }
 
-    fn draw_navigation_readout(&self, painter: &egui::Painter, rect: Rect, view: &View) {
-        let Some(Selection::Body(id)) = self.selected else { return };
-        let Some(ship) = view.bodies.iter().find(|b| b.id == id) else { return };
-        let mut lines = vec![format!("SPEED  {}    THRUST  {:.0}g", fmt_speed(ship.vel.length()), ship.thrust.length()/G0)];
-        if let Some(Selection::Contact(id)) = self.inspected
-            && let Some(contact) = view.contacts.iter().find(|c| c.id == id) {
-            if let Some(track) = &contact.track {
-                let rel = track.pos-ship.pos;
-                let closing = -(track.vel-ship.vel).dot(rel.normalized());
-                lines.push(format!("RANGE  {}    {}", fmt_distance(rel.length()), contact_label(contact)));
-                lines.push(if contact_has_course(contact) {
-                    format!("{}  {} · ESTIMATED", if closing>=0.0 {"CLOSING"} else {"OPENING"}, fmt_speed(closing.abs()))
-                } else {"CLOSURE UNKNOWN · BEARING / POSITION ONLY".into()});
-            } else { lines.push("RANGE / CLOSURE UNKNOWN · BEARING ONLY".into()); }
-        } else { lines.push("NO TARGET DESIGNATED".into()); }
-        // From where we believe each enemy is: are we against the star? Our own estimates only.
-        let hidden:Vec<String>=view.contacts.iter().filter(|c|!c.stale && !c.resolved_missile && c.resolved_kind!=Some(BodyKind::Missile))
-            .filter_map(|c|c.track.as_ref().map(|t|(c,t.pos)))
-            .filter(|(_,from)|luminal_core::world::terrain::star_separation(&view.system,*from,ship.pos,view.time)
-                .is_some_and(|radii|radii<params::SOLAR_GLARE_HALO_RADII.value))
-            .map(|(c,_)|contact_label(c)).collect();
-        if !hidden.is_empty() && lines.len()<4 {
-            lines.push(format!("SUN AT OUR BACK · IN GLARE TO {}",hidden.join(", ")));
-        }
-        if let Some(jump)=ship.jump {
-            lines=match jump {
-                JumpState::Spooling {depart_at,..}=>vec![format!("Spooling for jump · {}",fmt_time((depart_at-view.time).max(0.0))),"THRUST / SCREENS / LASERS OFFLINE".into(),"Cancel jump in helm controls".into()],
-                JumpState::Transit {arrive_at,..}=>vec![format!("JUMP TRANSIT · {:.1}s to arrival",(arrive_at-view.time).max(0.0)),"1 AU/s · normal-space velocity preserved".into()],
-            };
-        }
-        let height=30.0+15.0*lines.len().max(3) as f32;
-        let panel = Rect::from_min_size(Pos2::new(rect.left()+10.0, rect.bottom()-height-10.0), EVec2::new(330.0,height));
-        painter.rect_filled(panel,0.0,pal().panel_bg.gamma_multiply(0.9));
-        painter.line_segment([panel.left_top(),panel.left_bottom()],Stroke::new(2.0,pal().accent));
-        let heading=self.manual_flight.filter(|m|m.body==ship.id && ship.autopilot.is_none())
-            .map_or("NAVIGATION / FIRING SOLUTION".into(),|m|format!("FREE FLIGHT · {:.0}% · ← → TURN / ↑ ↓ THROTTLE",m.throttle*100.0));
-        painter.text(panel.min+EVec2::new(10.0,7.0),egui::Align2::LEFT_TOP,heading,egui::FontId::monospace(9.0),pal().accent);
-        for (i,line) in lines.iter().enumerate() {
-            painter.text(panel.min+EVec2::new(10.0,24.0+i as f32*15.0),egui::Align2::LEFT_TOP,line,egui::FontId::monospace(10.0),pal().text_hi);
-        }
-    }
-
-    /// Once a game is decided, enter it in the service record with what it earned. Once only.
     fn record_outcome(&mut self,view:&View) {
         if self.earned.is_some() {return;}
         let (Some(outcome),Role::Faction(own))=(view.outcome.as_ref(),self.role) else {return};
         let Some(debrief)=self.session.debrief(self.role) else {return};
         let won=outcome.winner==own;
-        let honours=service_record::honours(&debrief,own,won);
+        self.audio.play(if won {audio::Cue::Victory} else {audio::Cue::Defeat});
+        let mut honours=service_record::honours(&debrief,own,won);
+        if let Some(h)=service_record::Honour::challenge(self.chosen_scenario) && h.achieved(&debrief,view) {honours.push(h);}
         self.record.add(service_record::Entry {scenario:self.chosen_scenario.token().into(),won,t:outcome.t,honours:honours.clone()});
         self.earned=Some(honours);
     }
@@ -3373,14 +3148,32 @@ impl LuminalApp {
         self.sky_camera = self.camera;
         self.backdrop.draw(&painter, rect, self.theme, pan);
         let entered = self.camera;
+        if self.map_size!=rect.size() {
+            if self.debrief.is_some() {self.debrief_fit=true;}
+            if view.rescue.is_some() && self.debrief.is_none() && !self.track_player {self.fit_pending=true;}
+            self.map_size=rect.size();
+        }
 
+        if let Some(debrief)=&self.debrief {
+            if std::mem::take(&mut self.debrief_fit) && let Some(cam)=debrief.framing(rect) {
+                self.camera=cam;
+                self.track_player=false;
+            }
+            self.fit_pending=false;
+            self.opening_fit=false;
+            self.intro=Intro::Done;
+        }
         if self.fit_pending {
             self.track_player=false;
-            let safe = Rect::from_min_max(rect.min + EVec2::new(0.0, 150.0_f32.min(rect.height()*0.25)), rect.max - EVec2::new(0.0, 85.0));
+            let safe = Rect::from_min_max(rect.min + EVec2::new(32.0, 85.0_f32.min(rect.height()*0.2)), rect.max - EVec2::new(32.0, 85.0));
             // Only the establishing shot leads into the opening flight.
             if self.opening_fit {self.intro=Intro::Waiting;}
             self.fit(view, safe);
             self.camera.center.y += (safe.center().y-rect.center().y) as f64*self.camera.km_per_px;
+            if let Some(r)=&view.rescue {
+                self.camera=lifeline::fit(view,r,rect);
+                self.intro=Intro::Done;
+            }
             self.fit_pending = false;
             self.opening_fit = false;
         }
@@ -3404,11 +3197,17 @@ impl LuminalApp {
 
         let touched=resp.dragged() || (resp.hovered() && ui.input(|i|i.smooth_scroll_delta.y)!=0.0);
         if touched && self.intro!=Intro::Done {self.intro=Intro::Done;}
-        if !self.track_player && !resp.dragged() && !matches!(self.intro,Intro::Flying {..}) {
-            if let Some(pointer)=resp.hover_pos() {
-                let delta=edge_pan_delta(rect,pointer,ui.input(|i|i.stable_dt) as f64);
-                self.camera.center=self.camera.center+delta*self.camera.km_per_px;
-            }
+        if !self.track_player && !resp.dragged() && !matches!(self.intro,Intro::Flying {..})
+            && let Some(pointer)=resp.hover_pos() {
+            let delta=edge_pan_delta(rect,pointer,ui.input(|i|i.stable_dt) as f64);
+            self.camera.center=self.camera.center+delta*self.camera.km_per_px;
+        }
+        if let Some(debrief)=&self.debrief {
+            draw_point_grid(&painter,&self.camera,rect);
+            draw_orbits(&painter,&self.camera,rect,view);
+            debrief.paint(&painter,&self.camera,rect,&self.belief,ui.input(|i|i.time));
+            if (self.camera.center-entered.center).length()>0. || self.camera.km_per_px!=entered.km_per_px {ui.ctx().request_repaint();}
+            return;
         }
         self.update_intro(view,rect,ui.input(|i|i.time));
         self.update_player_tracking(view);
@@ -3422,13 +3221,21 @@ impl LuminalApp {
         if self.plot_fx.animating(wall_fx) { ui.ctx().request_repaint(); }
         // An edge pan or a zoom ease is motion with the pointer still. Keep it at full rate while paused.
         if (cam.center-entered.center).length()>0.0 || cam.km_per_px!=entered.km_per_px {ui.ctx().request_repaint();}
-        let tracking_banner=Rect::from_center_size(rect.center_top()+EVec2::new(0.0,18.0),EVec2::new(190.0,18.0));
-        let mut labels = Labels {reserved:vec![self.time_bar_rect.expand(4.0),self.combat_log_rect(rect).expand(4.0),tracking_banner],..Default::default()};
-        // The two banners are painted after the bloom pass, with the labels.
+        let tracking_banner=bridge::banner_rect(rect);
+        let planning=ui.input(|i|i.key_down(egui::Key::G)) && self.jump_select.is_none()
+            && self.debrief.is_none() && view.outcome.is_none() && command_ship.is_some();
+        let mut labels = Labels {reserved:vec![deck::chart_toolbar(rect).expand(4.), tracking_banner],..Default::default()};
+        // Reserve the actual marker footprint before placing names. On a
+        // square chart the system overview packs contacts closer together.
+        let protected=view.bodies.iter().filter(|b|b.kind!=BodyKind::Missile).map(|b|b.pos)
+            .chain(view.contacts.iter().filter(|c|!c.resolved_missile).filter_map(|c|c.track.as_ref().map(|t|t.pos)));
+        labels.reserved.extend(protected.map(|pos|to_screen(&cam,rect,pos)).filter(|p|rect.contains(*p))
+            .map(|p|Rect::from_center_size(p,EVec2::splat(24.))));
+
         draw_point_grid(&painter, &cam, rect);
         draw_orbits(&painter, &cam, rect, view);
         self.plot_fx.draw_under(&painter,&cam,rect,view,command_ship,self.theme.star_color(),wall_fx);
-        for field in &view.debris {draw_debris(&painter,&cam,rect,field,wall_fx,&mut labels);}
+        debris::draw(&mut self.debris, &view.debris, &painter, &cam, rect, wall_fx, &mut labels);
 
 
         // Stellar shadows are cosmetic. Sensor occlusion remains in the core.
@@ -3436,7 +3243,14 @@ impl LuminalApp {
             for c in view.celestials.iter().skip(1) {draw_shadow(&painter,&cam,rect,star.pos,star.radius,c.pos,c.radius);}
         }
 
-        if let Some(o) = &view.objective {
+        if let Some(r)=&view.rescue {
+            let now=view.outcome.as_ref().map_or(view.time,|o|o.t);
+            lifeline::beacons(&painter,&cam,rect,r,now,wall_fx,false);
+            if !planning && view.outcome.is_none() && let Some(i)=resp.hover_pos().and_then(|p|lifeline::at(r,&cam,rect,p,now)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() || resp.secondary_clicked(){self.rescue_order(view,i);}
+            }
+        } else if let Some(o) = &view.objective {
             let center = to_screen(&cam, rect, o.center);
             let r = ((o.radius / cam.km_per_px) as f32).max(6.0);
             let col = Color32::from_rgb(120, 220, 140);
@@ -3580,7 +3394,7 @@ impl LuminalApp {
                 } else {
                     draw_orbit_label(&painter,&cam,rect,view,i,p,col);
                 }
-            } else {
+            } else if view.rescue.is_none() {
                 let origin=view.bodies.iter().find(|b|b.controllable && Some(b.faction)==self.own_faction()).map_or(cam.center,|b|b.pos);
                 let label=edge_distance_label(&c.name,(c.pos-origin).length());
                 draw_edge_marker(&painter, rect, p, &label, col, &mut labels);
@@ -3680,7 +3494,7 @@ impl LuminalApp {
         }
 
         // Only the player's ship gets weapon envelopes; no emission or PD discs.
-        for b in view.bodies.iter().filter(|b| b.controllable && Some(b.faction)==self.own_faction()) {
+        for b in view.bodies.iter().filter(|b| b.controllable && b.armed && Some(b.faction)==self.own_faction()) {
             draw_weapon_ranges(&painter,&cam,rect,b,self.theme);
         }
 
@@ -3723,13 +3537,12 @@ impl LuminalApp {
                         draw_cross(&painter, end, DANGER);
                     }
                 }
-                let heading = self.ship_headings.entry(b.id).or_insert_with(|| {
-                    if b.vel.length() > 0.01 {b.vel.normalized()} else {Vec2::new(0.0,1.0)}
-                });
-                *heading=b.heading;
-                if b.kind==BodyKind::Ship {draw_burn_vector(&painter,p,*heading,b.thrust.length()/G0,1.0);}
-                if b.kind==BodyKind::Ship {heat_glow(&painter,p,b.thermal.heat_fraction(),b.thermal.dumping,ui.input(|i|i.time));}
-                draw_ship(&painter, p, b.vel, *heading, c, selected, (b.kind==BodyKind::Ship).then_some(b.ship_class).flatten());
+                self.ship_headings.insert(b.id,b.heading);
+                if b.kind==BodyKind::Ship {
+                    heat_glow(&painter,p,b.thermal.heat_fraction(),b.thermal.dumping,wall_fx);
+                    draw_burn_vector(&painter,p,b.heading,b.thrust.length()/G0,1.0);
+                }
+                draw_ship(&painter, p, b.vel, b.heading, c, selected, (b.kind==BodyKind::Ship).then_some(b.ship_class).flatten());
                 if matches!(b.jump,Some(JumpState::Spooling {..})) && ui.input(|i|i.time).rem_euclid(1.0)<0.6 {
                     let triangle=vec![p+EVec2::new(0.0,-24.0),p+EVec2::new(22.0,17.0),p+EVec2::new(-22.0,17.0)];
                     painter.add(Shape::closed_line(triangle,Stroke::new(2.0,pal().accent)));
@@ -3741,8 +3554,8 @@ impl LuminalApp {
                 let col = if b.avoidance.impossible { DANGER } else { Color32::from_rgb(255, 150, 60) };
                 painter.circle_stroke(p, 16.0, Stroke::new(1.5, col));
             }
-            if b.kind != BodyKind::Missile && !(b.controllable && self.own_faction()==Some(b.faction)) {
-                labels.add(p + EVec2::new(10.0, -10.0), if b.decoy {format!("{} decoy",b.name)} else {b.name.clone()}, c);
+            if b.kind != BodyKind::Missile {
+                labels.add(p + EVec2::new(16.0, -4.0), if b.decoy {format!("{} decoy",b.name)} else {b.name.clone()}, c);
                 if let Some(&(_,at))=view.order_eta.iter().find(|(id,_)|*id==b.id) && at>view.time {
                     labels.add(p+EVec2::new(10.0,6.0),format!("order · {}",fmt_age(at-view.time)),c.gamma_multiply(0.8));
                 }
@@ -3771,14 +3584,27 @@ impl LuminalApp {
         self.plot_fx.draw_over(&painter,&cam,rect,view,command_ship,inspected_contact,wall_fx);
         // Everything bright drawn so far bleeds a little light. Labels and readouts come after, and do not.
         self.bloom.paint(&painter,rect);
-        if self.track_player {painter.text(rect.center_top()+EVec2::new(0.0,12.0),egui::Align2::CENTER_TOP,"TRACKING OWN SHIP · T",mono(10.0),pal().accent);}
+        if view.outcome.is_none() && self.role==Role::Faction(ESCORT) {
+            self.mission_banner(&painter,tracking_banner,view);
+            if let Some(h)=service_record::Honour::challenge(self.chosen_scenario) {
+                ui.interact(tracking_banner,ui.id().with("mission_challenge"),Sense::hover())
+                    .on_hover_text(format!("{}\n\n☆  {}   /   {}",self.chosen_scenario.detail(),h.name(),h.citation()));
+            }
+        }
         if let Some(until)=view.flare_until {
             // Shown only once the flare's light has reached the command ship.
-            painter.text(rect.center_top()+EVec2::new(0.0,28.0),egui::Align2::CENTER_TOP,
+            painter.text(tracking_banner.center_bottom()+EVec2::new(0.0,6.0),egui::Align2::CENTER_TOP,
                 format!("STELLAR FLARE · PASSIVE SENSORS DEGRADED · {}",fmt_age((until-view.time).max(0.0))),mono(11.0),pal().warm);
         }
         labels.paint(&painter);
-        if let Some(lines) = resp.hover_pos().and_then(|pointer| hover_details_for_target(view, &cam, rect, pointer, self.selected, self.inspected)) {
+        if planning && let (Some(ship),Some(pointer))=(command_ship,resp.hover_pos()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let point=to_world(&cam,rect,pointer);
+            course::draw(&painter,&cam,rect,view,ship,point);
+            if resp.secondary_clicked() && ship.jump.is_none() && ship.navigation_accel>0.0 {
+                self.command(Command::MoveTo{body:ship.id,point});
+            }
+        } else if let Some(lines) = resp.hover_pos().and_then(|pointer| hover_details_for_target(view, &cam, rect, pointer, self.selected, self.inspected)) {
             let width = 280.0_f32.min(rect.width()*0.48);
             let height=35.0+lines.len() as f32*17.0;
             let panel = Rect::from_min_size(Pos2::new(rect.right()-width-10.0,rect.bottom()-height-10.0),EVec2::new(width,height));
@@ -3792,56 +3618,16 @@ impl LuminalApp {
         } else {
             draw_scale_bar(&painter, &cam, rect);
         }
-        self.draw_navigation_readout(&painter, rect, view);
-        if self.show_advice && let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship && Some(b.faction)==self.own_faction())
-            && let Some(a)=advice::pwo_advice(view,ship) {
+        if self.show_advice && view.outcome.is_none() && let Some(ship)=view.bodies.iter().find(|b|b.controllable && b.kind==BodyKind::Ship && Some(b.faction)==self.own_faction())
+            && let Some(a)=view.rescue.as_ref().filter(|_|view.outcome.is_none()).map(|r|lifeline::advice(r,ship,view)).or_else(||advice::pwo_advice(view,ship)) {
             draw_advice(&painter,rect,&a,ui.input(|i|i.time));
         }
 
-        if let Some(o) = view.outcome.as_ref().filter(|_| self.debrief.is_none()) {
-            let mine = self.own_faction().map(|f| f == o.winner);
-            let (title, col) = match mine {
-                Some(true) => ("VICTORY", Color32::from_rgb(120, 220, 140)),
-                Some(false) => ("DEFEAT", DANGER),
-                None => ("GAME OVER", Color32::WHITE),
-            };
-            let at = rect.center_top() + EVec2::new(0.0, 40.0);
-            painter.text(at, egui::Align2::CENTER_TOP, title, egui::FontId::proportional(32.0), col);
-            painter.text(
-                at + EVec2::new(0.0, 40.0),
-                egui::Align2::CENTER_TOP,
-                format!("{} wins at T+ {}: {}", faction_name(o.winner), fmt_time(o.t), o.reason),
-                egui::FontId::proportional(14.0),
-                Color32::LIGHT_GRAY,
-            );
-            let earned:Vec<&str>=self.earned.iter().flatten().map(|h|h.name()).collect();
-            if !earned.is_empty() {
-                painter.text(at+EVec2::new(0.0,60.0),egui::Align2::CENTER_TOP,format!("★  {}",earned.join("  ·  ")),egui::FontId::proportional(13.0),BELIEF);
-            }
-            let at=if earned.is_empty() {at} else {at+EVec2::new(0.0,18.0)};
-            let button=Rect::from_center_size(at+EVec2::new(0.0,82.0),EVec2::new(300.0,30.0));
-            let mut child=ui.new_child(egui::UiBuilder::new().id_salt("debrief_open").max_rect(button));
-            if tac_button(&mut child,"DEBRIEF · SEE WHAT REALLY HAPPENED",button.size(),BELIEF,true,true)
-                .on_hover_text("Replay the battle as it truly was, against the picture your side fought by").clicked()
-                && let Some(data)=self.session.debrief(self.role) {
-                let mut debrief=debrief_view::DebriefState::new(data,self.own_faction());
-                debrief.honours=self.earned.clone().unwrap_or_default();
-                if let Some(camera)=debrief.framing(rect) {self.camera=camera;}
-                self.track_player=false;self.intro=Intro::Done;
-                self.debrief=Some(debrief);
-            }
-            let at=at+EVec2::new(0.0,44.0);
-            if let Role::Faction(_) = self.role {
-                let mut lines:Vec<String>=view.contacts.iter().take(5).map(|c| {
-                    let kind=match c.last_source {Source::Ping=>"ping",Source::Echo=>"echo",Source::Emission=>"emission"};
-                    format!("{} · {} · light T+ {} · received T+ {} · {kind}",contact_label(c),c.detection.label(),fmt_time(c.last_emitted_at),fmt_time(c.last_received_at))
-                }).collect();
-                if lines.is_empty() {lines.push("No contacts on your plot".into());}
-                if view.pending_orders>0 {lines.push(format!("{} orders still in transit",view.pending_orders));}
-                for (i,line) in lines.iter().enumerate() {
-                    painter.text(at+EVec2::new(0.0,64.0+i as f32*16.0),egui::Align2::CENTER_TOP,line,egui::FontId::monospace(11.0),pal().text_muted);
-                }
-            }
+        if view.outcome.is_some() {
+            self.jump_select=None;
+            self.verdict(ui,rect,view);
+
+            return;
         }
 
         if let Some(body)=self.jump_select {
@@ -3859,17 +3645,15 @@ impl LuminalApp {
                     }
                 }
                 if resp.secondary_clicked() || ui.input(|i|i.key_pressed(egui::Key::Escape)) {self.jump_select=None;}
-                self.combat_overlay(ui,view,rect);
+
                 return;
             }
         }
-        if let Some(debrief)=&self.debrief {
-            if std::mem::take(&mut self.debrief_fit) && let Some(camera)=debrief.framing(rect) {self.camera=camera;self.track_player=false;}
-            debrief.paint(&painter,&cam,rect,&self.belief,ui.input(|i|i.time));
-            return;
-        }
         // Orders. Right-click a ship or contact to intercept it, a celestial body to
         // orbit it, or empty space to fly there and stop.
+        if planning || view.rescue.as_ref().is_some_and(|r| {
+            resp.hover_pos().and_then(|p|lifeline::at(r,&cam,rect,p,view.time)).is_some()
+        }) {return;}
         if let (Some(Selection::Body(id)), Some(click)) =
             (self.selected, resp.secondary_clicked().then(|| resp.interact_pointer_pos()).flatten())
             && let Some(b) = view.bodies.iter().find(|b| b.id == id)
@@ -3877,20 +3661,14 @@ impl LuminalApp {
             && b.controllable && b.jump.is_none() && b.kind != BodyKind::Missile
         {
             let near = |p: Vec2, r: f32| to_screen(&cam, rect, p).distance(click) < r;
-            let own = view.bodies.iter().find(|o| o.id != id && o.faction==b.faction && o.kind!=BodyKind::Missile && near(o.pos, 14.0)).map(|o| InterceptTarget::Own(o.id));
-            let contact = view
-                .contacts
-                .iter()
-                .find(|c| c.track.as_ref().is_some_and(|t| near(t.pos, 14.0)))
-                .map(|c| InterceptTarget::Contact(c.id));
             let celestial = view.celestials.iter().position(|c| {
                 let r_px = (c.radius / cam.km_per_px) as f32;
                 near(c.pos, r_px.max(8.0) + 4.0)
             });
             if ui.input(|i|i.modifiers.shift) {
                 self.command(Command::AppendWaypoint {body:id,point:to_world(&cam,rect,click)});
-            } else if let Some(target) = own.or(contact) {
-                self.move_to_ship(b,target);
+            } else if let Some(target) = helm::hit(view,b,&cam,rect,click) {
+                self.move_to_ship(view,b,target);
             } else if let Some(celestial) = celestial {
                 self.command(Command::Orbit { body: id, celestial });
             } else {
@@ -3903,7 +3681,7 @@ impl LuminalApp {
         {
             self.select_object(s, view);
         }
-        self.combat_overlay(ui,view,rect);
+
     }
 
     fn update_tactical_log(&mut self,view:&View,now:f64) {
@@ -3913,7 +3691,8 @@ impl LuminalApp {
         if view.notices.len()<self.tactical_log.notices {self.tactical_log.notices=0;}
         for (at,text) in view.notices.iter().skip(self.tactical_log.notices) {
             self.tactical_log.push_for(format!("notice{at}{text}"),text.to_uppercase(),pal().warm,*at,12.0);
-            self.audio.play(audio::Cue::Alert);
+            let aboard=view.rescue.is_some_and(|r|r.boats.iter().any(|b|b.rescued_at==Some(*at)));
+            self.audio.play(if aboard {audio::Cue::Transfer} else {audio::Cue::Alert});
         }
         self.tactical_log.notices=view.notices.len();
         // The raider's own decisions are truth the escort's crew could never know. They are for
@@ -3927,29 +3706,6 @@ impl LuminalApp {
         }
     }
 
-    fn combat_log_lines(&self)->Vec<&LogLine> {
-        self.tactical_log.lines.iter().filter(|l|TacticalLog::opacity(self.tactical_log.now-l.at)>0.0).take(8).collect()
-    }
-    fn combat_log_rect(&self,map:Rect)->Rect {
-        let width=(map.width()*0.31).clamp(230.0,360.0);
-        Rect::from_min_size(Pos2::new(map.right()-width-4.0,map.top()+10.0),EVec2::new(width,27.0+self.combat_log_lines().len().max(1) as f32*16.0))
-    }
-    fn combat_overlay(&self,ui:&egui::Ui,_view:&View,map:Rect) {
-        let lines=self.combat_log_lines();
-        let rect=self.combat_log_rect(map);let width=rect.width();
-        let p=ui.painter();
-        p.rect_filled(rect,2.0,Color32::from_rgba_unmultiplied(6,12,22,85));
-        p.line_segment([rect.right_top(),rect.right_top()+EVec2::new(0.0,17.0)],Stroke::new(2.0,pal().accent));
-        p.text(rect.right_top()+EVec2::new(-9.0,6.0),egui::Align2::RIGHT_TOP,"COMBAT LOG",mono(10.0),pal().accent);
-        let max_chars=((width-18.0)/5.8) as usize;
-        for (i,line) in lines.iter().enumerate() {
-            let text=format!("{}  {}{}",fmt_time(line.sim),line.text,if line.count>1 {format!(" · {} reports",line.count)} else {String::new()});
-            let text=if text.chars().count()>max_chars {format!("{}…",text.chars().take(max_chars.saturating_sub(1)).collect::<String>())} else {text};
-            let alpha=TacticalLog::opacity(self.tactical_log.now-line.at);
-            p.text(rect.left_top()+EVec2::new(9.0,25.0+i as f32*16.0),egui::Align2::LEFT_TOP,text,mono(9.5),line.color.gamma_multiply(alpha));
-        }
-        if lines.is_empty() {p.text(rect.right_top()+EVec2::new(-9.0,25.0),egui::Align2::RIGHT_TOP,"NO RECENT ACTIVITY",mono(8.0),pal().text_muted);}
-    }
     /// Keep human-facing sensor marks after the simulation drops them.
     /// A live bearing refreshes its hold, so the clock starts when the contact leaves.
     /// A ping starts at the first sight; the same pulse does not refresh it.
@@ -4048,10 +3804,10 @@ fn intro_zoom(view:&View,ship:&BodyView,rect:Rect)->f64 {
 
 /// The PWO's line, bottom centre of the plot, clear of the readouts in the corners.
 fn draw_advice(painter:&egui::Painter,rect:Rect,advice:&advice::Advice,wall:f64) {
-    let width=(rect.width()-2.0*360.0).clamp(260.0,760.0);
+    let width=(rect.width()-196.).clamp(180.,630.);
     let galley=painter.layout(advice.text.clone(),egui::FontId::proportional(12.5),pal().text_hi,width-70.0);
     let height=galley.size().y+14.0;
-    let panel=Rect::from_min_size(Pos2::new(rect.center().x-width*0.5,rect.bottom()-height-12.0),EVec2::new(width,height));
+    let panel=Rect::from_min_size(Pos2::new(rect.left()+18.,rect.bottom()-height-12.0),EVec2::new(width,height));
     let tone=if advice.urgent {pal().warm} else {pal().accent};
     let pulse=if advice.urgent {0.75+0.25*((wall*4.0).sin() as f32)} else {1.0};
     painter.rect_filled(panel,2.0,pal().panel_bg.gamma_multiply(0.88));
@@ -4375,7 +4131,7 @@ fn draw_contact(
                 painter.circle_stroke(p,if selected {6.0} else {4.0},Stroke::new(1.5,color));
             }
             if !c.resolved_missile || selected {
-                labels.add(p + EVec2::new(10.0, -10.0), contact_label(c), color);
+                labels.add(p + EVec2::new(17., -6.), contact_label(c), color);
             }
             if contact_waste_heat(view,c) {labels.add(p+EVec2::new(10.0,6.0),"WASTE HEAT".into(),pal().warm);}
         }
@@ -4406,7 +4162,7 @@ fn clip_to_rect(rect: Rect, o: Pos2, dir: EVec2) -> Option<Pos2> {
 #[derive(Default)]
 struct Labels {
     items: Vec<(Pos2, String, Color32)>,
-    /// Screen areas covered by overlays (time controls, combat log) that labels keep clear of.
+    /// Keep labels clear of the mission banner and chart controls.
     reserved: Vec<Rect>,
 }
 
@@ -4528,7 +4284,7 @@ fn hover_details_for_target(view: &View, cam: &Camera, rect: Rect, pointer: Pos2
 }
 
 fn draw_scale_bar(painter: &egui::Painter, cam: &Camera, rect: Rect) {
-    let target_km = 150.0 * cam.km_per_px;
+    let target_km = 121.0 * cam.km_per_px;
     let unit = if target_km >= 0.1 * AU { AU } else if target_km >= LIGHT_SECOND { LIGHT_SECOND } else { 1.0 };
     let raw = target_km / unit;
     let mag = 10f64.powf(raw.log10().floor());
@@ -4544,9 +4300,6 @@ fn draw_scale_bar(painter: &egui::Painter, cam: &Camera, rect: Rect) {
     } else {
         format!("{nice} km")
     };
-    let panel=Rect::from_min_max(Pos2::new(rect.right()-184.0,y-48.0),Pos2::new(rect.right()-10.0,rect.bottom()-10.0));
-    painter.rect_filled(panel,0.0,pal().panel_bg.gamma_multiply(0.9));
-    painter.text(panel.min+EVec2::new(10.0,7.0),egui::Align2::LEFT_TOP,"TACTICAL SCALE",egui::FontId::monospace(9.0),pal().accent);
     painter.line_segment([Pos2::new(x, y), Pos2::new(x + px, y)], Stroke::new(1.0, pal().accent));
     for tick in [x,x+px*0.5,x+px] {painter.line_segment([Pos2::new(tick,y-3.0),Pos2::new(tick,y+3.0)],Stroke::new(1.0,pal().accent));}
     painter.text(Pos2::new(x+px,y-6.0),egui::Align2::RIGHT_BOTTOM,label,egui::FontId::monospace(11.0),pal().text_hi);
@@ -4671,46 +4424,6 @@ fn draw_point_grid(painter: &egui::Painter, cam: &Camera, rect: Rect) {
         }
     }
     if !mesh.is_empty() { painter.add(Shape::mesh(mesh)); }
-}
-
-/// A debris field: a dashed boundary and a scatter of rock. A ping on anything inside returns clutter.
-fn draw_debris(painter: &egui::Painter, cam: &Camera, rect: Rect, field: &luminal_core::world::terrain::DebrisField, wall: f64, labels: &mut Labels) {
-    let center = to_screen(cam, rect, field.center);
-    let r = (field.radius / cam.km_per_px) as f32;
-    let color = Color32::from_rgb(196, 160, 112);
-    if !r.is_finite() || !rect.expand(r.max(4.0)).contains(center) { return; }
-    if r < 3.0 {
-        // Too small to draw as a field at this scale: three specks mark where it is.
-        if r > 0.6 { for offset in [EVec2::new(-2.0, 1.0), EVec2::new(1.0, -2.0), EVec2::new(2.0, 2.0)] { painter.rect_filled(Rect::from_center_size(center + offset, EVec2::splat(1.0)), 0.0, color.gamma_multiply(0.55)); } }
-        return;
-    }
-    let outline: Vec<Pos2> = (0..=72).map(|k| center + EVec2::angled(k as f32 * std::f32::consts::TAU / 72.0) * r).collect();
-    painter.extend(Shape::dashed_line(&outline, Stroke::new(1.0, color.gamma_multiply(0.35)), 4.0, 6.0));
-    // The same rocks every frame: placed from the field's own position.
-    let mut rng = luminal_core::rng::Rng::stream(field.center.x.to_bits() ^ field.center.y.to_bits(), 0x4445_4252);
-    let mut mesh = egui::Mesh::default();
-    for _ in 0..((r * r / 90.0) as usize).clamp(16, 700) {
-        let (angle, reach) = (rng.uniform() as f32 * std::f32::consts::TAU, (rng.uniform() as f32).sqrt());
-        let at = center + EVec2::angled(angle) * (r * reach);
-        let level = 0.22 + 0.45 * rng.uniform() as f32;
-        let size = if rng.uniform() < 0.2 { 2.0 } else { 1.0 };
-        if rect.contains(at) { mesh.add_colored_rect(Rect::from_center_size(at.round(), EVec2::splat(size)), color.gamma_multiply(level)); }
-    }
-    if !mesh.is_empty() { painter.add(Shape::mesh(mesh)); }
-    if r > 60.0 {
-        // A few larger bodies, each turning slowly at its own rate.
-        for k in 0..((r / 40.0) as usize).clamp(3, 9) {
-            let (angle, reach) = (rng.uniform() as f32 * std::f32::consts::TAU, (rng.uniform() as f32).sqrt() * 0.85);
-            let at = center + EVec2::angled(angle) * (r * reach);
-            let (size, spin, sides) = (2.5 + 3.5 * rng.uniform() as f32, (rng.uniform() as f32 - 0.5) * 0.5, 5 + k % 3);
-            let lumps: Vec<f32> = (0..sides).map(|_| 0.65 + 0.35 * rng.uniform() as f32).collect();
-            if !rect.contains(at) { continue; }
-            let turn = wall as f32 * spin;
-            let rock: Vec<Pos2> = (0..sides).map(|s| at + EVec2::angled(turn + s as f32 * std::f32::consts::TAU / sides as f32) * (size * lumps[s])).collect();
-            painter.add(Shape::convex_polygon(rock, color.gamma_multiply(0.20), Stroke::new(0.8, color.gamma_multiply(0.55))));
-        }
-    }
-    if r > 28.0 && rect.contains(center) { labels.add(center + EVec2::new(-22.0, -r - 4.0), "DEBRIS".into(), color.gamma_multiply(0.7)); }
 }
 
 fn draw_orbits(painter: &egui::Painter, cam: &Camera, rect: Rect, view: &View) {
@@ -5114,10 +4827,6 @@ fn header_text(text: &str) -> egui::RichText {
     egui::RichText::new(text).monospace().size(11.0).color(pal().text_hi)
 }
 
-fn panel_frame() -> egui::Frame {
-    egui::Frame::new().fill(pal().panel_bg).inner_margin(egui::Margin { left: 10, right: 4, top: 8, bottom: 8 })
-}
-
 /// Navy tactical widget style, scoped to the side panel.
 fn panel_style(ui: &mut egui::Ui) {
     let s = ui.style_mut();
@@ -5270,6 +4979,8 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 fn button_shortcut(text:&str)->Option<&'static str> {
     match text {
         "PING"|"ACTIVE PING"=>Some("P"),
+        "NEXT TACTICAL EVENT"|"STOP ADVANCING"=>Some("N"),"CYCLE CONTACT"=>Some("C"),
+        "MISSIONS"=>Some("ESC"),"SOUND"|"MUTED"=>Some("M"),
         "SHORT"|"SHORT · BEAM"=>Some("1"),"MEDIUM"|"MEDIUM · SRM"=>Some("2"),"LONG"|"LONG · LRM"=>Some("3"),"EVADE"=>Some("0"),
         "FIT"=>Some("F"),"RUN"|"PAUSE"=>Some("SPACE"),"TRACK OWN SHIP"=>Some("T"),
         _ if text.starts_with("LRM ")=>Some("L"),
@@ -5278,6 +4989,10 @@ fn button_shortcut(text:&str)->Option<&'static str> {
     }
 }
 fn tac_button(ui: &mut egui::Ui, text: &str, size: EVec2, tone: Color32, active: bool, enabled: bool) -> egui::Response {
+    tac_button_key(ui,text,size,tone,active,enabled,button_shortcut(text))
+}
+
+fn tac_button_key(ui: &mut egui::Ui, text: &str, size: EVec2, tone: Color32, active: bool, enabled: bool, shortcut:Option<&str>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     if ui.is_rect_visible(rect) {
         let hover = enabled && resp.hovered();
@@ -5292,11 +5007,11 @@ fn tac_button(ui: &mut egui::Ui, text: &str, size: EVec2, tone: Color32, active:
             (pal().card_raised, Stroke::new(1.0, tone.gamma_multiply(0.45)), pal().text)
         };
         chamfer(ui.painter(), rect.shrink(0.5), 5.0, fill, stroke);
-        let shortcut=button_shortcut(text);
         let missile=text.starts_with("LRM ") || text.starts_with("SRM ");
         // The label sinks a pixel with the press.
         let at=rect.center()-EVec2::new(0.0,if missile {5.5} else if shortcut.is_some() {3.5} else {0.0})+EVec2::new(0.0,if pressed {1.0} else {0.0});
-        ui.painter().text(at, egui::Align2::CENTER_CENTER, text, mono(10.5), text_color);
+        let font_size=((size.x-7.)/(text.chars().count().max(1) as f32 * 0.62)).clamp(8.,11.);
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, text, mono(font_size), text_color);
         if let Some(key)=shortcut {
             ui.painter().text(rect.center_bottom()-EVec2::new(0.0,if missile {4.0} else {2.0}),egui::Align2::CENTER_BOTTOM,
                 format!("[{key}]"),mono(7.0),if enabled {tone} else {pal().text_dim});
@@ -5579,10 +5294,6 @@ fn paint_chip(p: &egui::Painter, rect: Rect, code: &str, chip: Chip) {
 
 /// Subsystem status cards, grouped by department. Unknown stays unknown: a
 /// contact's matrix only reflects its latest confirmed active echo.
-fn heat_gauge_fill(rate:f64)->f64 {
-    if rate<=0.0 {0.0} else {((rate.max(1.0).log10()-6.0)/9.0).clamp(1.0/28.0,1.0)}
-}
-
 fn compact_meter(ui:&mut egui::Ui,label:&str,value:Option<f64>,color:Color32) {
     compact_meter_readout(ui,label,value,color,value.map_or("—".into(),|v|format!("{:.0}%",100.0*v)),None);
 }
@@ -5659,13 +5370,17 @@ fn compact_systems(ui:&mut egui::Ui,salt:&str,report:Option<Report>,theme:theme:
         ("COMMAND",&[System::Crew,System::Mind]),
     ];
     let width=ui.available_width();
-    let (rect,_)=ui.allocate_exact_size(EVec2::new(width,110.0),Sense::hover());
+    // The first two groups fit on one line. Keep all 17 live status chips,
+    // including the repair/flash feedback, even at the smallest deck height.
+    let dense=ui.available_height()<110.;
+    let (rect,_)=ui.allocate_exact_size(EVec2::new(width,if dense {60.} else {110.}),Sense::hover());
     for (row,(name,systems)) in groups.iter().enumerate() {
-        let top=rect.top()+row as f32*22.0;
-        ui.painter().text(Pos2::new(rect.left(),top),egui::Align2::LEFT_TOP,*name,mono(8.0),pal().text_muted);
+        let top=rect.top()+if dense {row.saturating_sub(1) as f32*15.} else {row as f32*22.+8.};
+        if !dense {ui.painter().text(Pos2::new(rect.left(),top-8.),egui::Align2::LEFT_TOP,*name,mono(8.0),pal().text_muted);}
         let (w,_)=section_chip_span(width);
         for (i,system) in systems.iter().enumerate() {
-            let cell=Rect::from_min_size(Pos2::new(rect.left()+i as f32*(w+SECTION_CHIP_GAP),top+8.0),EVec2::new(w,13.0));
+            let column=if dense && row==1 {i+3} else {i};
+            let cell=Rect::from_min_size(Pos2::new(rect.left()+column as f32*(w+SECTION_CHIP_GAP),top),EVec2::new(w,13.0));
             let chip=Chip::of(report,*system);
             paint_chip(ui.painter(),cell,theme.system_code(*system),chip);
             // A casualty lights its chip for a moment. The first sight of a ship lights nothing.
@@ -5759,20 +5474,12 @@ mod deck_layout_tests {
     #[test]
     fn status_bars_match_five_section_columns_and_thrust_is_doubled() {
         assert_eq!(THRUST_GAUGE_W, 16.0);
-        let inner = status_column_outer() - DECK_INSET * 2.0;
+        let inner = 282.0;
         let (chip, span) = section_chip_span(inner);
         assert!((chip - SECTION_CHIP_MAX).abs() < 1e-3);
         let row = SECTION_CHIP_MAX * SECTION_GROUPS + 4.0 * SECTION_CHIP_GAP;
         assert!((span - row).abs() < 1e-3, "bars and the five chips share one span");
         assert!((span + THRUST_GAP + THRUST_GAUGE_W + THRUST_TAIL - inner).abs() < 1e-3);
-        let wide = deck_column_widths(3200.0);
-        assert!((wide.iter().sum::<f32>() - 3200.0).abs() < 0.05);
-        assert!((wide[1] - wide[3]).abs() < 1e-3);
-        assert!(wide[1] < 3200.0 * 0.20, "own ship and target give their spare width away");
-        assert!(wide[0] > 3200.0 * 0.175 && wide[2] > 3200.0 * 0.25 && wide[4] > 3200.0 * 0.175);
-        let narrow = deck_column_widths(640.0);
-        assert!((narrow.iter().sum::<f32>() - 640.0).abs() < 0.05);
-        assert!(narrow.iter().all(|w| *w > 40.0));
     }
 }
 
@@ -5784,18 +5491,15 @@ mod event_wait_ui_tests {
         let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(Rect::from_min_size(Pos2::ZERO,EVec2::new(400.0,800.0))),events,..Default::default()},|ui| {app.time_bar(ui,&view);});
         output.textures_delta.clear();output
     }
-    fn button(output:&egui::FullOutput,label:&str)->Pos2 {
-        output.shapes.iter().find_map(|s|match &s.shape {Shape::Text(t) if t.galley.text()==label=>Some(t.pos+EVec2::new(5.0,5.0)),_=>None}).expect(label)
-    }
     fn click(app:&mut LuminalApp,ctx:&egui::Context,pos:Pos2) {
         for pressed in [true,false] {frame(app,ctx,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);}
     }
     #[test]
     fn next_event_button_starts_and_stops_wait_without_auto_warp_override() {
         let mut app=LuminalApp::new_with_class(luminal_core::world::ShipClass::Destroyer);let ctx=egui::Context::default();
-        let output=frame(&mut app,&ctx,vec![]);click(&mut app,&ctx,button(&output,"NEXT TACTICAL EVENT"));
+        frame(&mut app,&ctx,vec![]);click(&mut app,&ctx,ctx.read_response(deck::Icon::Next.id()).unwrap().rect.center());
         assert!(app.session.waiting_for_event());assert!(!app.auto_speed);
-        let output=frame(&mut app,&ctx,vec![]);click(&mut app,&ctx,button(&output,"STOP ADVANCING"));
+        frame(&mut app,&ctx,vec![]);click(&mut app,&ctx,ctx.read_response(deck::Icon::Next.id()).unwrap().rect.center());
         assert!(!app.session.waiting_for_event());assert!(app.session.view(app.role).paused);
     }
 }

@@ -7,5 +7,5 @@ license.workspace = true
 [dependencies]
 luminal-core = { path = "../luminal-core" }
 eframe = { version = "0.36", features = ["glow"] }
-rodio = { version = "0.21", default-features = false, features = ["playback", "wav"] }
+rodio = { version = "0.21", default-features = false, features = ["playback", "wav", "flac"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

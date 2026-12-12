@@ -42,6 +42,8 @@ pub mod terrain;
 pub mod events;
 #[path = "debrief.rs"]
 pub mod debrief;
+#[path = "rescue.rs"]
+pub mod rescue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FactionId(pub u8);
@@ -66,9 +68,9 @@ pub struct MissileFit {pub rounds:[u32;2],pub launchers:[u32;2]}
 impl ShipClass {
     pub fn missile_fit(self)->MissileFit {
         let (rounds,launchers)=match self {
-            Self::Picket=>([20,0],[1,0]),Self::Frigate=>([12,10],[1,1]),
-            Self::Destroyer=>([24,18],[4,3]),Self::Cruiser=>([24,36],[6,6]),
-            Self::Battleship=>([48,48],[12,8]),Self::Transport=>([0,0],[0,0]),
+            Self::Picket=>([24,0],[1,0]),Self::Frigate=>([14,12],[1,1]),
+            Self::Destroyer=>([24,21],[4,3]),Self::Cruiser=>([30,42],[6,6]),
+            Self::Battleship=>([60,56],[12,8]),Self::Transport=>([0,0],[0,0]),
         };
         MissileFit {rounds,launchers}
     }
@@ -637,7 +639,7 @@ impl Present {
 pub struct World {
     profile:Option<SimulationProfile>,
     pub probes_enabled:bool,
-    /// Hide and Seek has no jump. Every other scenario leaves this on.
+    /// Some missions are flown entirely in normal space.
     pub jumps_enabled:bool,
     interceptor_solutions:BTreeMap<(BodyId,BodyId),sensors::SeekerFix>,
     probability_flights:BTreeMap<BodyId,weapon_probability::Flight>,
@@ -658,6 +660,7 @@ pub struct World {
     pub losses: Vec<Loss>,
     pub hits: Vec<Hit>,
     pub objective: Option<Objective>,
+    pub(crate) rescue: Option<rescue::Rescue>,
     pub outcome: Option<Outcome>,
     outcome_exit:Option<BodyId>,
     pub alerts: Vec<Alert>,
@@ -813,6 +816,7 @@ impl World {
             losses: vec![],
             hits: vec![],
             objective: None,
+            rescue: None,
             outcome: None,outcome_exit:None,
             alerts: vec![],
             scheduler,
@@ -1803,7 +1807,7 @@ impl World {
                     None=>(Vec2::ZERO,Some(AutopilotStatus::NoTrack)),
                 }
             },
-            Some(Order::Route) if b.autopilot.is_some_and(|a|a.status==AutopilotStatus::Passed)=>
+            Some(Order::Flyby(_) | Order::Route) if b.autopilot.is_some_and(|a|a.status==AutopilotStatus::Passed)=>
                 (Vec2::ZERO,Some(AutopilotStatus::Passed)),
             Some(Order::Route)=>{
                 let (thrust,progress,done)=b.route.as_ref().map_or((Vec2::ZERO,0.0,true),|route|
@@ -1853,13 +1857,32 @@ impl World {
                         }
                         else {(Vec2::ZERO,Some(AutopilotStatus::NoTrack))}
                     },
-                    Some((ts, ta)) => {
-                        {
-                            let r = if flyby { autopilot::flyby(s, ts, ta, limit) } else if let Some(range)=keep {if matches!(b.autopilot.map(|a|a.order),Some(Order::CombatRange(..))) {autopilot::combat_approach(s,ts,ta-self.system.gravity(s.pos,t),range,limit)} else {autopilot::keep_range(s,ts,ta-self.system.gravity(s.pos,t),range,limit)}} else { autopilot::rendezvous(s, ts, ta-self.system.gravity(s.pos,t),limit) };
-                            let holding = r.gap.abs() < keep.map_or(0.5*autopilot::STANDOFF_KM,|r|(r*0.01).max(500.0)) && r.rel_speed < 1.0;
-                            let status = if holding && !flyby { AutopilotStatus::Holding } else { AutopilotStatus::Closing { eta: r.eta, range: r.gap } };
-                            (r.thrust, Some(status))
+                    Some((ts, ta)) if flyby => {
+                        let r = autopilot::flyby(s, ts, ta, limit);
+                        let opening = (ts.pos - s.pos).dot(ts.vel - s.vel) >= 0.0;
+                        // Require a real approach first. An opening ship at the start
+                        // of an order and a distant, noisy fix are not a completed pass.
+                        let crossed = b.autopilot.is_some_and(|ap| matches!(ap.status,
+                            AutopilotStatus::Closing {range, ..} if range.min(r.gap) <= crate::units::LIGHT_SECOND.max(r.rel_speed * SENSOR_FRAME_S.value)));
+                        if r.gap < 1.0 || (opening && crossed) {
+                            (Vec2::ZERO, Some(AutopilotStatus::Passed))
+                        } else if opening {
+                            (r.thrust, Some(AutopilotStatus::Manoeuvring))
+                        } else {
+                            (r.thrust, Some(AutopilotStatus::Closing {eta:r.eta,range:r.gap}))
                         }
+                    }
+                    Some((ts, ta)) => {
+                        let ff = ta - self.system.gravity(s.pos, t);
+                        let r = match keep {
+                            Some(range) if matches!(b.autopilot.map(|a|a.order), Some(Order::CombatRange(..))) =>
+                                autopilot::combat_approach(s, ts, ff, range, limit),
+                            Some(range) => autopilot::keep_range(s, ts, ff, range, limit),
+                            None => autopilot::rendezvous(s, ts, ff, limit),
+                        };
+                        let holding = r.gap.abs() < keep.map_or(0.5*autopilot::STANDOFF_KM,|r|(r*0.01).max(500.0)) && r.rel_speed < 1.0;
+                        let status = if holding { AutopilotStatus::Holding } else { AutopilotStatus::Closing { eta: r.eta, range: r.gap } };
+                        (r.thrust, Some(status))
                     }
                 }
             }
@@ -1988,6 +2011,7 @@ impl World {
                 Event::PointDefencePulse(pulse)=>self.resolve_point_defence(pulse),
                 Event::TacticalFrame => {
                     self.tactical_frame();
+                    if self.rescue.is_some() { self.rescue_frame(); }
                     self.scheduler.schedule(self.time + TACTICAL_FRAME_S.value, Event::TacticalFrame);
                 }
                 Event::Step(id,generation) => {if self.bodies[id.0 as usize].step_generation==generation {self.step(id);}},
@@ -2057,6 +2081,11 @@ impl World {
         if self.outcome.is_some() || self.time<deadline {return;}
         let resumed=self.time;
         self.time=deadline;
+        if self.rescue.is_some() {
+            self.decide(o.attacker, "The rescue gate closed before extraction".into());
+            self.time = resumed;
+            return;
+        }
         // A clock with nobody to arrive is a relief force on its way: the defender holds out.
         if o.defeat.is_none() {
             let reason=if o.prize_taken {"Relief arrived before the raider withdrew".to_string()} else {format!("Relief arrived: the {} held",o.name)};
@@ -2247,6 +2276,8 @@ impl World {
 
     /// Has the protected body reached the objective?
     fn check_objective(&mut self, id: BodyId) {
+        // Rescue checks pickups and the gate together on the one-second tactical clock.
+        if self.rescue.is_some() { return; }
         let Some(o) = self.objective.clone() else { return };
         if self.outcome.is_some() { return; }
         let Some(s) = self.bodies[id.0 as usize].trajectory.state_at(self.time) else { return };
@@ -3325,6 +3356,41 @@ mod tests {
     }
 
     #[test]
+    fn every_target_mode_coasts_on_stale_light_and_resumes_only_on_a_fresh_report() {
+        for mode in 0..5 {
+            let (mut world,contact)=beam_trial();
+            let pilot=BodyId(0);
+            // Do not start exactly on the one-light-second Alongside station.
+            world.bodies[0].trajectory=Trajectory::new(0., State {
+                pos:Vec2::new(20.*AU,4.*LIGHT_SECOND),vel:Vec2::ZERO,
+            });
+            let target=InterceptTarget::Contact(contact);
+            let side=FactionId(0);
+            let mut report=world.perception(side).unwrap().contacts[&contact].last;
+            match mode {
+                0=>world.set_intercept(pilot,target),
+                1=>world.set_flyby(pilot,target),
+                2=>world.set_alongside(pilot,target),
+                _=>world.set_combat_range(pilot,target,mode==3),
+            }.unwrap();
+            let order=world.bodies[0].autopilot.unwrap().order;
+            assert!(world.bodies[0].trajectory.last().thrust.length()>0., "{order:?}");
+            world.time=TRACK_STALE_S.value+1.;
+            world.guide(pilot);
+            assert_eq!(world.bodies[0].autopilot.unwrap().status,AutopilotStatus::NoTrack,"{order:?}");
+            assert_eq!(world.bodies[0].trajectory.last().thrust,Vec2::ZERO,"{order:?}");
+            report.sensor_received_at=world.time;
+            report.decider_received_at=world.time;
+            report.emitted_at=world.time-1.;
+            world.perceptions.get_mut(&side).unwrap().ingest(report,&world.system);
+            world.guide(pilot);
+            assert_eq!(world.bodies[0].autopilot.unwrap().order,order);
+            assert_ne!(world.bodies[0].autopilot.unwrap().status,AutopilotStatus::NoTrack,"{order:?}");
+            assert!(world.bodies[0].trajectory.last().thrust.length()>0.,"{order:?}");
+        }
+    }
+
+    #[test]
     fn enemy_alongside_uses_sensor_estimate_and_coasts_without_track() {
         let (mut w,c)=beam_trial();
         let pos=w.state(BodyId(0),w.time).unwrap().pos+Vec2::new(0.0,LIGHT_SECOND);
@@ -3905,10 +3971,10 @@ mod tests {
         w.queue_launch(BodyId(0),c,Payload::Nuclear).unwrap();assert_eq!(w.bodies[0].missile_queued[1],8);
         w.bodies[0].damage.systems[crate::damage::System::Launcher as usize]=crate::damage::Condition::Damaged;
         assert_eq!(w.bodies[0].volley_size(Payload::Nuclear),4);assert_eq!(w.bodies[0].volley_size(Payload::Kinetic),12);
-        w.advance_to(10.0);
+        w.advance_to(MISSILE_LAUNCH_INTERVAL_S.value);
         assert_eq!(w.bodies.iter().filter(|b|b.missile.is_some()).count(),12);
         assert_eq!(w.bodies[0].missile_queued[1],0);assert_eq!(w.bodies[0].magazine[1],8);
-        assert_eq!(w.bodies[0].missile_ready_at[1],20.0);
+        assert_eq!(w.bodies[0].missile_ready_at[1],120.0);
     }
 
     #[test]
@@ -4387,11 +4453,11 @@ mod tests {
         }
         assert_eq!(w.bodies[0].magazine, [9, 9]);
         assert_eq!(w.bodies[0].missile_queued, [1, 1]);
-        w.advance_to(4.999);
+        w.advance_to(29.999);
         assert_eq!(w.bodies.iter().filter(|b| b.kind == BodyKind::Missile).count(), 2);
         w.advance_to(60.0);
         let shots: Vec<_> = w.bodies.iter().filter_map(|b| b.missile.map(|m| (b.trajectory.start(), m.payload))).collect();
-        assert_eq!(shots, vec![(0.0, Payload::Kinetic), (0.0, Payload::Nuclear), (5.0, Payload::Kinetic), (10.0, Payload::Nuclear)]);
+        assert_eq!(shots, vec![(0.0, Payload::Kinetic), (0.0, Payload::Nuclear), (30.0, Payload::Kinetic), (60.0, Payload::Nuclear)]);
         assert_eq!(w.bodies[0].magazine, [8, 8]);
         assert_eq!(w.bodies[0].missile_queued, [0; 2]);
     }
@@ -4511,6 +4577,30 @@ mod tests {
     }
 
     #[test]
+    fn flyby_of_a_crossing_ship_makes_one_pass_then_coasts() {
+        let base = Vec2::new(20.0 * AU, 0.0);
+        for velocity in [Vec2::new(0., 480.), Vec2::new(260., -320.)] {
+            let mut w = World::new(sun(), vec![
+                ship("Pilot", 0, base, Vec2::ZERO, Vec2::ZERO),
+                ship("Crossing", 0, base + Vec2::new(2e6, 0.), velocity, Vec2::ZERO),
+            ], 60., 1);
+            w.set_flyby(BodyId(0), InterceptTarget::Own(BodyId(1))).unwrap();
+            let mut distance=f64::INFINITY;
+            for step in 1..=800 {
+                w.advance_to(step as f64 * 5.);
+                let me=w.state(BodyId(0),w.time()).unwrap();
+                let other=w.state(BodyId(1),w.time()).unwrap();
+                distance=distance.min((me.pos-other.pos).length());
+                if w.bodies[0].autopilot.unwrap().status==AutopilotStatus::Passed {break;}
+            }
+            assert!(distance<20_000., "missed by {distance} km, drift {velocity:?}");
+            assert_eq!(w.bodies[0].autopilot.unwrap().status,AutopilotStatus::Passed);
+            w.advance_to(4800.);
+            assert_eq!(w.bodies[0].trajectory.last().thrust,Vec2::ZERO);
+        }
+    }
+
+    #[test]
     fn flyby_retains_closing_speed_and_can_switch_to_matching() {
         let base = Vec2::new(20.0 * AU, 0.0);
         let specs = vec![
@@ -4519,13 +4609,19 @@ mod tests {
         ];
         let mut w = World::new(sun(), specs, 60.0, 1);
         w.set_flyby(BodyId(0), InterceptTarget::Own(BodyId(1))).unwrap();
-        w.advance_to(1600.0);
+        w.advance_to(1200.0);
         assert!(matches!(w.bodies[0].autopilot.unwrap().status, AutopilotStatus::Closing {..}));
         let own=w.state(BodyId(0),w.time()).unwrap();
         let target=w.state(BodyId(1),w.time()).unwrap();
         assert!(w.bodies[0].trajectory.last().thrust.dot(target.pos-own.pos)>0.0);
+        w.advance_to(1600.0);
         let speed = w.state(BodyId(0), w.time()).unwrap().vel.length();
         assert!(speed > 1000.0, "flyby must not brake: {speed}");
+        assert_eq!(w.bodies[0].autopilot.unwrap().status,AutopilotStatus::Passed);
+        assert_eq!(w.bodies[0].trajectory.last().thrust, Vec2::ZERO);
+        w.advance_to(1800.0);
+        assert_eq!(w.bodies[0].autopilot.unwrap().status,AutopilotStatus::Passed);
+        assert_eq!(w.bodies[0].trajectory.last().thrust, Vec2::ZERO);
         w.set_intercept(BodyId(0), InterceptTarget::Own(BodyId(1))).unwrap();
         w.advance_to(12000.0);
         assert_eq!(w.bodies[0].autopilot.unwrap().status, AutopilotStatus::Holding);

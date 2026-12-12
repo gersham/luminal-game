@@ -1,16 +1,18 @@
-> Current implementation update (2026-09-28): the missile and jump sections in
-> [README.md](README.md#missile-model) describe the playable tuning. Offensive
-> missiles now fly physical fuel-budgeted trajectories; nominal range circles
-> are not hard cutoffs. LRMs have a 120-minute lifetime and a 0.4/0.9/0.1 AU
-> boost/coast/terminal profile at 1.4 AU. SRMs remain powered throughout flight.
-> Auto-evade evaluates benefit before burning, unseen LRM cruise tracks require
-> acquisition, and received active echoes improve missile fire control.
-> Destroyer and larger jump drives spool for ten minutes and preserve velocity.
-> Older conceptual values below remain design history where they differ.
+> **Playable tuning, December 2026.** See the [current loadouts and missile
+> model](README.md#missile-model) and [flight controls](README.md#first-flight).
+> Banks deliver one volley immediately, then reload independently for 30 game
+> seconds (SRM) or 60 (LRM). Stock scales with ship class. At the nominal
+> range circle even a fresh echo retains only half the supported hit roll.
+> The opponent reassesses at reload. Point defence reaches 6 ls, with one
+> shot per warship mount every 10 seconds and a nominal 50% chance of
+> stopping an isolated inbound round over a full approach.
+>
+> Jump drives spool for one hour and preserve velocity. The following
+> earlier design notes include historical values that differ from play.
 
 # TL7 ship combat mechanics — design handoff
 
-## Current playtest calibration (September 27)
+## Historical playtest calibration (September 27)
 
 This block supersedes historical calibration figures below. Offensive payloads are
 LRM (nuclear proximity, 1,500 g, 29,979 km/s delta-v, 75 TJ maximum coupling) and
@@ -83,22 +85,30 @@ Map contacts are T1, T2 until resolved, then use class plus the same integer:
 FF for frigate, BB for battleship, CV for cruiser (requested game convention),
 TR for transport. Missiles remain × markers; defensive interceptors are points.
 Target screen heat and thrust come only from the received sensor picture.
-LRM/SRM fire buttons carry a bottom-edge estimated-delivery bar, computed
-from received position/velocity uncertainty, search footprint, correction budget
-and endurance. Below 1% the fire button is inhibited. This is a
-heuristic before enemy defences, not a Monte Carlo calibrated probability.
-The four-quarter command deck is commands, own status, target status, target orders.
-No game event changes the selected time warp.
+The firing rows show estimated hit chance from received measurements before
+enemy defences, plus ammunition, pending rounds and reload time. The SRM
+requires a resolved track and at least 1% estimated chance. The LRM also
+accepts speculative shots. Both firing rows and helm controls remain visible
+while the player inspects the log or changes system settings.
+The command deck separates the current course from the next helm target.
+Inspecting a ship does not redirect the helm. Clicking a manoeuvre or pressing
+its key sends a new order. Direct map orders preserve the inspected contact.
 
-Manoeuvres: MATCH comes alongside and matches velocity; FLYBY burns for a maximum-speed
-pass; LONG holds 3 AU, MEDIUM 1 AU, SHORT 0.03 AU; EVADE burns away at maximum thrust.
-Selecting an enemy defaults to LONG. LONG/MEDIUM/SHORT burn towards a fresh
-bearing-only contact, then brake or withdraw to hold the selected separation once
-a range solution is received. EVADE burns away from a direction-only contact.
-Stale evidence causes coasting; MATCH and FLYBY require a fresh resolved range.
-Hidden bearing triangulation does not override the bearing-only manoeuvre. All use received information and collision
-avoidance. The raider now starts twice the previous separation (about 1.28 AU).
-The opening briefing supplies only a bearing, never an enemy position/course.
+- **Intercept** follows a fresh bearing until a position arrives. It then
+  matches velocity and holds a nominal 1,000 km separation.
+- **Flyby** uses the received velocity to account for transverse movement.
+  It burns through the encounter and coasts on completion. An initially
+  receding ship does not count as a completed pass.
+- **Alongside** joins a one-light-second formation. An escort can move
+  forward to screen a friendly under threat.
+- **Close** and **Standoff** hold a range and match motion. Standoff adapts
+  when the ship runs out of long-range rounds.
+
+Only Intercept can start on a bearing alone. A stale contact leaves the ship
+coasting until new light arrives. Collision avoidance and automatic evasion
+can temporarily take control. **Auto Pause** is an optional client setting.
+It reads the same reports as the plot.
+
 Bearing fade is measured from receipt, not emission; hostile ping indications no
 longer replace the chevron of a resolved ship.
 
@@ -142,15 +152,25 @@ drive emissions. Interceptor propulsion is separate and unchanged.
 
 ## Current command and reconnaissance rules
 
-### Desktop debugging start
+### Starting a mission
 
-The desktop client opens at 50×, with the player's frigate selected, the raider
-targeted, and an intercept/match-velocity order already issued. Its initial camera
-frames the two combatants. A supplied briefing uses the raider's historical light
-and velocity, not a continuing truth feed; ordinary sensor rules apply afterward.
-The top-bar **Restart** button recreates this initial setup, resets all combat
-state and UI selections, and replaces `logs/latest.log`. The original unbriefed
-scenario remains available to headless fixtures. Screenshot fixtures remain paused.
+The mission room lets you choose a scenario and fleet before the clock starts.
+The game opens at 5× on AUTO and adapts to the received picture. Pause to
+retry the same map, or return to the mission room to deploy with a new seed.
+A new logged game replaces `logs/latest.log`. Screenshot fixtures remain paused.
+
+### Lifeline
+
+Three lifeboats have 87, 162 and 264 minutes of air. A transfer requires
+60 uninterrupted game seconds within 150,000 km at no more than 80 km/s.
+Moving too far away or too fast resets that boat's timer. A transfer may
+finish on the last second of air. Docking, expiry and extraction are evaluated
+on the one-second tactical clock. Advancing to the next event pauses when a
+crew boards or a boat runs out of air.
+
+The gate closes at five hours. Enter with two or three crews to win.
+If two lifeboats expire first, the mission ends immediately. Saving all
+three and extracting earns **All Hands**.
 
 ### Damage and damage control
 
@@ -285,7 +305,7 @@ Four things lower what a look returns. None is an extra detection roll.
 
 - **A giant behind the target.** A passive look at a target within four disc radii of a giant planet's direction, with the planet behind it, returns a bearing at best. Active returns are unaffected.
 - **The star behind the target.** A passive look at a target within 6 apparent stellar radii of the star's direction, with the star behind it, returns nothing: the target is lost in the glare. Out to 18 apparent radii it loses one level. Apparent radii shrink with distance from the star, so the glare is wide in the inner system and narrow far out. Active returns are unaffected. A side can work out from its own estimates whether it is against the star from where it believes an enemy to be; the navigation readout and the PWO line say so.
-- **Debris.** Two fields sit in gaps between planetary orbits, placed by the scenario seed. An active return from a target inside one is an approximate position at best. Passive looks are unaffected.
+- **Debris.** Two curved streams of rock and ice sit in gaps between planetary orbits. Their positions and shapes repeat for a given seed. The uneven edges of each stream define where an active return gives an approximate position at best. Passive looks are unaffected.
 - **Stellar flare.** While a flare's light is on a sensor, every passive look loses one level. The front travels at c, so each ship is dazzled at its own time, and a ship in a planet's shadow is not dazzled at all.
 
 Missile seekers ignore all four.
@@ -296,11 +316,11 @@ A scenario may schedule events from its seed. A side learns of one when its ligh
 
 | Scenario | Event |
 |---|---|
-| Escort | A flare between hours 4 and 9. Two games in five, a drive casualty on the transport between hours 3 and 8. |
-| Raid | A flare between hours 4 and 9. The station's relief squadron arrives at hour 32. |
-| Hide and Seek | A flare between hours 5 and 11. |
+| Escort | A 20% chance of a flare between hours 4 and 9. Two games in five, a drive casualty on the transport between hours 3 and 8. |
+| Raid | A 20% chance of a flare between hours 4 and 9. The station's relief squadron arrives at hour 32. |
+| Hide and Seek | A 20% chance of a flare between hours 5 and 11. |
 | Armada | Between hours 12 and 16 a destroyer jumps in for whichever side has fewer armed ships. Level sides get nobody. |
-| Convoy | Seven games in ten, a drive casualty on the second transport between hours 4 and 8. Three in ten, a flare. |
+| Convoy | Seven games in ten, a drive casualty on the second transport between hours 4 and 8. A 10% chance of a flare between hours 5 and 10. |
 | Relief | Half the time, an enemy frigate jumps in between hours 6 and 9. |
 | Last Ship | Half the time, an enemy picket jumps in between hours 3 and 5. |
 

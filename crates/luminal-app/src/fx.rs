@@ -3,6 +3,12 @@
 use super::*;
 use egui::epaint::Mesh;
 
+pub(super) fn texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let img = image::load_from_memory(bytes).expect("embedded sky").to_rgb8();
+    let size = [img.width() as usize, img.height() as usize];
+    ctx.load_texture(name, egui::ColorImage::from_rgb(size, img.as_raw()), egui::TextureOptions::LINEAR)
+}
+
 /// Segments around a full-size ring. Small rings use fewer; see `segments`.
 const SEGMENTS: usize = 48;
 
@@ -156,14 +162,29 @@ struct Star {
     layer: usize,
 }
 
-/// The sky behind the plot: a tinted nebula, a band of unresolved stars, and three layers
-/// of stars that slide very slightly as the map pans. Zooming in place moves nothing,
-/// because the stars are too far for any of this to be real parallax; the drift is only
-/// a cue that the map is moving. Built once, and rebuilt only when the pan has moved a
-/// layer by a visible amount.
+impl theme::Theme {
+    fn starfield(self) -> &'static [u8] {
+        match self {
+            Self::Luminal => include_bytes!("../../../assets/sky/sol-stars.png"),
+            Self::GrimDark => include_bytes!("../../../assets/sky/vesper-stars.png"),
+            Self::Imperium => include_bytes!("../../../assets/sky/kestrel-stars.png"),
+            Self::Culture => include_bytes!("../../../assets/sky/quiet-reach-stars.png"),
+        }
+    }
+}
+
+/// Cover the map at the original aspect ratio, including when the window is tiled.
+fn sky_uv(view: EVec2, image: EVec2) -> Rect {
+    let ratio = (view.x / view.y) / (image.x / image.y);
+    Rect::from_center_size(Pos2::new(0.5, 0.5), EVec2::new(ratio.min(1.), ratio.recip().min(1.)))
+}
+
+/// The distant exposure stays fixed. Three nearer layers slide slightly with
+/// a pan and rebuild only after accumulating a visible amount of movement.
 #[derive(Default)]
 pub(super) struct Backdrop {
-    theme: Option<usize>,
+    skies: [Option<egui::TextureHandle>; theme::Theme::ALL.len()],
+    theme: Option<theme::Theme>,
     stars: Vec<Star>,
     /// Accumulated pan, px.
     pan: EVec2,
@@ -175,12 +196,19 @@ impl Backdrop {
     /// `pan` is how far the map moved under the view since the last frame, in pixels.
     pub(super) fn draw(&mut self, painter: &egui::Painter, rect: Rect, theme: theme::Theme, pan: EVec2) {
         if rect.width() < 8.0 || rect.height() < 8.0 { return; }
-        if self.theme != Some(theme as usize) {
-            self.theme = Some(theme as usize);
+        if self.theme != Some(theme) {
+            self.theme = Some(theme);
             self.stars = stars(theme);
             self.key = None;
+            self.pan = EVec2::ZERO;
+        } else if pan.x.is_finite() && pan.y.is_finite() && pan.length() < PAN_JUMP_PX {
+            self.pan += pan;
         }
-        if pan.x.is_finite() && pan.y.is_finite() && pan.length() < PAN_JUMP_PX { self.pan += pan; }
+        let plate = self.skies[theme as usize].get_or_insert_with(|| {
+            texture(painter.ctx(), &format!("{} sky", theme.star_name()), theme.starfield())
+        });
+        let uv = sky_uv(rect.size(), plate.size_vec2());
+        painter.image(plate.id(), rect, uv, light(Color32::WHITE, 0.50));
         // The nearest layer decides when anything has visibly moved.
         let shift = self.pan * PARALLAX[2];
         let key = (rect.left() as i32, rect.top() as i32, rect.width() as i32, rect.height() as i32, (shift.x * 2.0).round() as i32, (shift.y * 2.0).round() as i32);
@@ -216,30 +244,10 @@ fn stars(theme: theme::Theme) -> Vec<Star> {
 fn sky(rect: Rect, theme: theme::Theme, stars: &[Star], pan: EVec2) -> Mesh {
     let mut mesh = Mesh::default();
     let [tint, second] = sky_tint(theme);
-    // Nebula: a few very large, very faint clouds. Fixed, like the band.
-    let mut rng = luminal_core::rng::Rng::stream(0x4e45_4255 + theme as u64, 5);
-    for cloud in 0..6 {
-        let at = rect.min + EVec2::new(rng.uniform() as f32 * rect.width(), rng.uniform() as f32 * rect.height());
-        let radius = rect.height() * (0.28 + 0.34 * rng.uniform() as f32);
-        let color = if cloud % 2 == 0 { tint } else { second };
-        let level = 0.022 + 0.022 * rng.uniform() as f32;
-        rings(&mut mesh, at, &[(0.0, light(color, level)), (radius * 0.45, light(color, level * 0.55)), (radius, light(color, 0.0))], |_| 1.0);
-    }
-    // A faint band of unresolved stars across the field, the way a galactic plane sits in a real sky.
-    let axis = EVec2::new(0.93, -0.37);
-    let across = EVec2::new(-axis.y, axis.x);
-    let middle = rect.center() + across * (rect.height() * 0.08);
-    let reach = rect.width() + rect.height();
-    let half = rect.height() * 0.3;
-    let base = mesh.vertices.len() as u32;
-    for end in [-reach, reach] {
-        for (offset, k) in [(-half, 0.0), (-half * 0.35, 0.03), (0.0, 0.05), (half * 0.35, 0.03), (half, 0.0)] {
-            mesh.colored_vertex(middle + axis * end + across * offset, light(tint, k));
-        }
-    }
-    for strip in 0..4 {
-        mesh.add_triangle(base + strip, base + strip + 5, base + strip + 1);
-        mesh.add_triangle(base + strip + 1, base + strip + 5, base + strip + 6);
+    // A trace of scattered light at the edges keeps the centre dark for tracks.
+    for (at, color) in [(rect.left_center(), tint), (rect.right_center(), second)] {
+        let radius = rect.height() * 0.86;
+        rings(&mut mesh, at, &[(0.0, light(color, 0.04)), (radius, light(color, 0.0))], |_| 1.0);
     }
     let count = ((rect.area() / 1500.0) as usize).clamp(80, stars.len());
     for star in &stars[..count] {
@@ -264,6 +272,21 @@ mod tests {
         assert_eq!((c.r(), c.g(), c.b(), c.a()), (100, 50, 25, 0));
         assert_eq!(light(Color32::WHITE, f32::NAN), Color32::from_rgba_premultiplied(0, 0, 0, 0));
         assert_eq!(light(Color32::WHITE, 9.0).r(), 255);
+    }
+
+    #[test]
+    fn system_skies_are_distinct_and_never_stretched() {
+        let mut seen = std::collections::HashSet::new();
+        for theme in theme::Theme::ALL {
+            assert!(seen.insert(theme.starfield()), "{theme:?} reuses another sky");
+            let img = image::load_from_memory(theme.starfield()).unwrap();
+            let size = EVec2::new(img.width() as f32, img.height() as f32);
+            for view in [EVec2::new(1280., 504.), EVec2::new(640., 630.), EVec2::new(2560., 756.)] {
+                let uv = sky_uv(view, size);
+                assert!(uv.width() == 1. || uv.height() == 1.);
+                assert!((uv.width() * size.x / (uv.height() * size.y) - view.x / view.y).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

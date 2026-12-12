@@ -6,8 +6,12 @@ use std::{collections::{BTreeMap,BTreeSet},io::Cursor,time::Instant};
 
 /// Ordered by urgency: when several fall in one frame the later ones are played first.
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug)]
-pub enum Cue {Click,Ping,PointDefence,Launch,Beam,JumpSpool,Jump,Spinal,Impact,Explosion,Contact,Alert}
-const ASSETS:[(Cue,&[u8]);12]=[
+pub enum Cue {Click,Ping,PointDefence,Launch,Beam,JumpSpool,Jump,Spinal,Impact,Explosion,Contact,Alert,Depart,Transfer,Victory,Defeat}
+const ASSETS:[(Cue,&[u8]);16]=[
+    (Cue::Depart,include_bytes!("../../../assets/audio/depart.wav")),
+    (Cue::Transfer,include_bytes!("../../../assets/audio/transfer.wav")),
+    (Cue::Victory,include_bytes!("../../../assets/audio/victory.wav")),
+    (Cue::Defeat,include_bytes!("../../../assets/audio/defeat.wav")),
     (Cue::Click,include_bytes!("../../../assets/audio/click.wav")),
     (Cue::Contact,include_bytes!("../../../assets/audio/contact.wav")),
     (Cue::Ping,include_bytes!("../../../assets/audio/ping.wav")),
@@ -27,13 +31,13 @@ fn cooldown(cue:Cue)->f64 {match cue {Cue::Click=>0.08,Cue::PointDefence=>0.3,Cu
 fn gain(cue:Cue)->f32 {match cue {Cue::Click=>0.5,Cue::PointDefence=>0.4,Cue::Beam=>0.45,Cue::Ping=>0.7,Cue::JumpSpool=>0.7,
     Cue::Jump=>0.9,_=>1.0}}
 /// How far a cue's pitch may wander between plays. Signals keep their pitch; physical sounds never repeat exactly.
-fn pitch_spread(cue:Cue)->f32 {match cue {Cue::Contact|Cue::Alert|Cue::Click=>0.0,Cue::Ping|Cue::JumpSpool=>0.01,_=>0.045}}
+fn pitch_spread(cue:Cue)->f32 {match cue {Cue::Click=>0.0,c if signal(c)=>0.0,Cue::Ping|Cue::JumpSpool=>0.01,_=>0.045}}
 /// Most a sound is moved toward one speaker. The far side never goes silent.
 const PAN_LIMIT:f32=0.7;
-/// Six voices, the drive and the music. Their peaks would all have to coincide at a full slider to reach full scale.
+/// Bound concurrent effects even when an entire fleet reports at once.
 const VOICES:usize=6;
-/// Contact and alert. They are never held back, and never hold back the sound they announce.
-fn signal(cue:Cue)->bool {matches!(cue,Cue::Contact|Cue::Alert)}
+/// Signals are never held back, and never hold back the sound they announce.
+fn signal(cue:Cue)->bool {matches!(cue,Cue::Contact|Cue::Alert|Cue::Depart|Cue::Transfer|Cue::Victory|Cue::Defeat)}
 /// Routine sounds leave a gap after one another, so a busy frame is one sound and not a smear.
 pub(super) fn crowded(cue:Cue,since_routine_s:Option<f64>)->bool {!signal(cue) && since_routine_s.is_some_and(|gap|gap<0.075)}
 /// Left and right gains for a place between -1 and 1. The centre is unity on both sides.
@@ -72,38 +76,54 @@ impl Clip {
 pub struct Audio {
     stream:Option<OutputStream>, samples:BTreeMap<Cue,Clip>, voices:Vec<Sink>,
     played:BTreeMap<Cue,Instant>, last:Option<Instant>,
-    pub volume:f32, pub music_volume:f32, pub muted:bool, music:Option<Sink>,
+    pub volume:f32, pub music_volume:f32, pub muted:bool, music:Option<super::score::Music>,
+    last_action:Option<Instant>,
     drive:Option<Sink>, drive_level:f32, noise:u64,
     initialized:bool, combat:BTreeSet<CombatLogKey>, jumps:BTreeSet<CombatLogKey>, bodies:BTreeSet<BodyId>,
     contacts:BTreeMap<ContactId,DetectionLevel>, contact_seen:BTreeMap<ContactId,Instant>,
     contact_latch:Option<Instant>, pings:BTreeSet<(u64,u64,u64)>, last_fresh_ping:Option<Instant>,
     resolved_announced:BTreeSet<ContactId>, ship_contacts:usize,
 }
+#[cfg(test)]
 impl Default for Audio {
-    fn default()->Self {
+    fn default()->Self {Self::silent()}
+}
+impl Audio {
+    pub fn open(theme:super::theme::Theme)->Self {
         let stream=if cfg!(test) || std::env::var_os("LUMINAL_SCREENSHOT").is_some() {None}
             else {match OutputStreamBuilder::open_default_stream() {Ok(mut s)=>{s.log_on_drop(false);Some(s)},Err(e)=>{eprintln!("Audio unavailable (continuing silently): {e}");None}}};
+        let Some(stream)=stream else {return Self::silent();};
         let samples=ASSETS.into_iter().filter_map(|(cue,bytes)|Some((cue,Clip::decode(bytes)?))).collect();
-        let music=stream.as_ref().and_then(|stream| {
-            let decoder=Decoder::try_from(Cursor::new(include_bytes!("../../../assets/audio/ambient.wav").as_slice())).ok()?;
-            let sink=Sink::connect_new(stream.mixer());sink.set_volume(0.25);
-            sink.append(decoder.buffered().repeat_infinite().fade_in(std::time::Duration::from_secs(3)));
-            Some(sink)
-        });
+        let music=super::score::Music::open(&stream,theme);
         // The drive runs all the time at zero level, so thrust fades it in without a start click.
-        let drive=stream.as_ref().and_then(|stream| {
-            let decoder=Decoder::try_from(Cursor::new(DRIVE)).ok()?;
+        let drive=Decoder::try_from(Cursor::new(DRIVE)).ok().map(|decoder| {
             let sink=Sink::connect_new(stream.mixer());sink.set_volume(0.0);
             sink.append(decoder.buffered().repeat_infinite());
-            Some(sink)
+            sink
         });
-        Self {stream,samples,voices:Vec::new(),played:BTreeMap::new(),last:None,volume:0.35,music_volume:0.25,muted:false,music,
-            drive,drive_level:0.0,noise:0x9e37_79b9_7f4a_7c15,
+        Self {stream:Some(stream),samples,music,drive,..Self::silent()}
+    }
+    pub fn select_theme(&self,theme:super::theme::Theme) {
+        if let Some(music)=&self.music {music.select(theme);}
+    }
+    fn silent()->Self {
+        Self {stream:None,samples:BTreeMap::new(),voices:Vec::new(),played:BTreeMap::new(),last:None,volume:0.35,music_volume:0.25,muted:false,music:None,
+            drive:None,drive_level:0.0,noise:0x9e37_79b9_7f4a_7c15,last_action:None,
             initialized:false,combat:BTreeSet::new(),jumps:BTreeSet::new(),bodies:BTreeSet::new(),contacts:BTreeMap::new(),contact_seen:BTreeMap::new(),
             contact_latch:None,pings:BTreeSet::new(),last_fresh_ping:None,resolved_announced:BTreeSet::new(),ship_contacts:0}
     }
-}
-impl Audio {
+    pub fn menu(&mut self) {
+        if let Some(music)=&self.music {music.menu();}
+        self.drive_level=0.;
+        if let Some(drive)=&self.drive {drive.set_volume(0.);}
+    }
+    /// Keep the hardware stream, settings, samples and musical clock across sorties.
+    /// Per-mission track IDs and cooldowns must start empty.
+    pub fn new_sortie(&mut self)->Self {
+        self.menu();
+        Self { stream:self.stream.take(),samples:std::mem::take(&mut self.samples),music:self.music.take(),
+            drive:self.drive.take(),muted:self.muted,music_volume:self.music_volume,volume:self.volume,..Self::silent() }
+    }
     fn contact_known(&self,id:ContactId)->bool {self.contacts.contains_key(&id) || self.contact_seen.contains_key(&id)}
     fn contact_cue(&mut self,id:ContactId,level:DetectionLevel)->bool {
         let first_resolution=level>=DetectionLevel::Resolved && self.resolved_announced.insert(id);
@@ -171,7 +191,12 @@ impl Audio {
                 _=>{}
             }
         }
+        if self.initialized && !cues.is_empty() {self.last_action=Some(Instant::now());}
         self.combat=view.combat.iter().map(key).collect();
+        if let Some(music)=&self.music {
+            let recent=self.last_action.is_some_and(|t|t.elapsed().as_secs_f32()<5.0);
+            music.mix(super::score::levels(view,own,recent,quiet));
+        }
         for event in &view.jump_events {
             if self.jumps.contains(&key(event)) {continue;}
             match event.kind {

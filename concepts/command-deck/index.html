@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luminal · Vertical command deck</title>
+<style>
+:root{color-scheme:dark;--ice:#72e5ee;--slate:#93abba;--ink:#ebf6fd;--line:#263947;--green:#81edb8;--red:#ff8583;--gold:#ffc176;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--ui:"Inter","Segoe UI",Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--ui);font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:none;cursor:pointer;border:0;padding:0;white-space:nowrap;transition:background .15s,color .15s,border-color .15s}
+button:focus-visible{outline:2px solid var(--ice);outline-offset:1px}
+button:hover{color:white;background:#82dffc12}
+button:active{filter:brightness(1.2)}
+[hidden]{display:none!important}
+.icon{width:19px;height:19px;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;stroke:currentColor;fill:none;flex-shrink:0}
+.row{display:flex;align-items:center;gap:9px}.apart{justify-content:space-between}.grow{flex:1}.sub{color:var(--slate)}
+.green{color:var(--green)}.aqua{color:var(--ice)}.amber{color:var(--gold)}.red{color:var(--red)}
+.mono{font-family:var(--mono)}
+.eyebrow{font:600 12px var(--mono);letter-spacing:1.55px;text-transform:uppercase}
+#showcase{width:100%;max-width:1920px;margin:auto}
+#viewport{width:100%;position:relative;aspect-ratio:16/10;overflow:hidden;isolation:isolate}
+#bridge{position:absolute;top:0;left:0;width:1152px;height:720px;transform-origin:top left;display:grid;grid-template-columns:1fr 720px;font:15px var(--ui);color:var(--ink);background:#060b13}
+aside{position:relative;min-width:0;display:grid;grid-template-rows:49px 106px 152px 103px 1fr 76px;background:linear-gradient(120deg,#152633 0,#0b1722 24%,#0a1520 66%,#0e1c28 100%);border-right:1px solid #477180;box-shadow:10px 0 40px #01060c77;z-index:1}
+aside>header,aside>section,aside>footer{padding:0 21px;border-bottom:1px solid var(--line);min-width:0}
+aside>header{background:#0b1722b0}
+.brand{font:700 17px var(--ui);letter-spacing:5px;color:#deedf4;gap:10px}
+.brand>svg{width:30px;height:30px}
+.iconbutton{height:30px;width:30px;color:#a7bfce;border-radius:4px}
+.iconbutton:hover,.iconbutton.active{background:#223c4a;color:var(--ice)}
+#timeControls{padding-top:12px;background:linear-gradient(102deg,#13283590,#0c1925)}
+#timeControls .row{gap:8px}
+#time{font:500 28px/34px var(--mono);letter-spacing:-1.5px;white-space:nowrap}
+#state{font:600 11px var(--mono);letter-spacing:1px;color:var(--gold)}
+#state.playing{color:var(--green)}
+.key{border:1px solid #324a5b;background:linear-gradient(#1b2e3c,#142533);border-radius:5px;font-size:15px;font-weight:600;height:34px;color:#e2eff8}
+.key:hover{border-color:#5ac4d2;background:#1e3b4a}
+.key.active{color:var(--ice);border-color:#4dbdcb;background:#163c49}
+.key svg{width:17px;height:17px}
+#run{width:79px;background:var(--ice);border-color:#b9f8fb;color:#09252f}
+#next{width:83px}
+#speeds{display:flex;align-items:center;margin-top:11px;gap:14px}
+#rates{display:flex;gap:1px;border-radius:4px;overflow:hidden;flex:1;background:#304452;border:1px solid #304452}
+#rates button{flex:1;font:600 13px var(--mono);height:29px;background:#0e1c28;color:#afc2cf}
+#rates button:is(.active,:hover){background:#204554;color:var(--ice)}
+#rates button:first-child{flex:1.25}
+#autoPause{font-size:13px;gap:7px;color:#c1d3dc}
+.toggle{width:25px;height:14px;border-radius:9px;background:#3e4c58;position:relative;display:inline-block}
+.toggle:after{content:"";display:block;width:10px;height:10px;position:absolute;left:2px;top:2px;border-radius:6px;background:#c9d6dd}
+.active .toggle{background:#206472}.active .toggle:after{left:13px;background:#8ff4f6}
+#own{padding-top:14px;display:grid;grid-template-columns:1fr 103px;gap:18px}
+.name{font-size:20px;font-weight:600;letter-spacing:.15px}
+.class{font-size:15px;color:#aac1cf}
+#own .icon,#contact .icon{width:22px;height:22px}
+#own .stats{font:13px var(--mono);margin:6px 0 10px 2px;color:#c0d5df}
+.meter{display:grid;grid-template-columns:66px 1fr 42px;gap:9px;align-items:center;height:19px;color:#b9cdda;font-size:13px}
+.meter b{font:13px var(--mono);color:#d8e6ec;text-align:right}
+.rail{position:relative;height:6px;background:#293c49;mask-image:repeating-linear-gradient(90deg,black 0 calc(10% - 2px),transparent calc(10% - 2px) 10%)}
+.rail i{display:block;width:var(--amount);background:currentColor;height:100%}
+#gauge{display:grid;place-items:center;align-self:center;padding-bottom:10px;position:relative}
+#gauge svg{width:106px;height:106px}
+#gauge .number{position:absolute;top:32px;height:35px;display:flex;align-items:center;font-family:var(--mono);font-size:26px;letter-spacing:-2px;color:var(--gold)}
+#gauge small{position:absolute;top:65px;font:12px var(--mono);letter-spacing:1.5px;color:#c1d1dd}
+#gauge .rate{position:absolute;bottom:8px;font:13px var(--mono);color:var(--green)}
+#contact{padding-top:12px;background:linear-gradient(100deg,#ff74600c,transparent 80%);position:relative}
+#contact:before{position:absolute;left:0;top:13px;width:3px;height:23px;background:var(--red);content:""}
+#contact .cycle{width:31px;height:27px;border:1px solid var(--line);border-radius:4px}
+#contact .cycle .icon{width:15px;height:15px}
+#contact .detail{display:grid;grid-template-columns:1fr 1.15fr 1fr;gap:18px;margin-top:11px}
+.metric label{display:block;font-size:12px;letter-spacing:1.1px;text-transform:uppercase;color:#94afbf;margin-bottom:4px}
+.metric span{font:16px var(--mono)}
+.metric:last-child{text-align:right}
+#stations{padding:0;position:relative}
+#tabs{height:42px;display:flex;align-items:stretch;justify-content:space-between;background:#09121c;border-bottom:1px solid var(--line);padding:0 10px}
+#tabs button{flex:1;gap:7px;color:#9fb7c6;font-size:15px;font-weight:600;border-bottom:2px solid transparent}
+#tabs button:nth-child(3){flex:1.2}
+#tabs button.active{color:var(--ice);border-color:var(--ice);background:linear-gradient(transparent,#4ed4de12)}
+#tabs button:hover{color:white}
+#station{padding:12px 21px 0}
+#course{height:28px;font:14px var(--mono);justify-content:space-between}
+#course b{font:600 16px var(--ui)}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:9px}
+.grid button{height:38px;font-size:15px}
+.grid .with-icon{font-size:14px;gap:5px}
+.grid button.double{grid-column:span 2}
+#flightActions{height:32px;margin-top:9px;display:flex;align-items:center;justify-content:space-between}
+#flightActions button{font-size:14px;gap:6px;color:#a7c4d4;padding:5px 0}
+#flightActions button:hover{color:var(--ice)}
+#flightActions .icon{width:16px;height:16px}
+.details{padding:0 21px 10px}
+.systems .key{flex-direction:column;gap:1px;height:50px;font-size:14px}
+.systems .key small{font:12px var(--mono);color:var(--ice)}
+#log{background:#07111bcc;display:flex;flex-direction:column;justify-content:center;gap:9px;align-items:stretch}
+#log button{justify-content:space-between;color:#b0c6d3}
+#log button:hover{color:var(--ice)}
+#logLine{font-size:14px;color:#d1e1e9;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+#logTime{color:#7999ae;font:13px var(--mono)}
+#drawer{position:absolute;left:0;bottom:0;width:100%;padding:19px 21px 22px;background:#101e2a;border-top:1px solid #38576b;box-shadow:0 -22px 90px #000a;z-index:5}
+#drawer h2{margin:0;font-size:18px}
+#drawerContent{margin-top:14px;max-height:340px;overflow:auto}
+#drawerContent .entry{display:flex;gap:13px;align-items:baseline;padding:10px 0;border-top:1px solid var(--line);font-size:15px;line-height:1.35}
+#drawerContent .entry span{font:13px var(--mono);color:var(--slate)}
+#drawerContent button.key{padding:0 10px}
+#drawerContent .row{margin-bottom:9px}
+#drawerContent label{display:flex;align-items:center;gap:15px;margin:16px 0}
+#drawerContent input{accent-color:var(--ice);flex:1}
+
+
+#plot{position:relative;overflow:hidden;isolation:isolate;background:#030711;width:720px;height:720px}
+#scene{position:absolute;inset:0;transform-origin:45% 48%;transition:transform .35s ease}
+#sky{width:100%;height:100%;display:block;object-fit:cover}
+#scene:after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,#020a12ca 0,transparent 17%,transparent 84%,#0209159e),radial-gradient(ellipse at 44% 45%,#112e4538,transparent 72%)}
+#chart{position:absolute;inset:0;z-index:1;font:15px var(--mono)}
+#chart text{paint-order:stroke;stroke:#050b14;stroke-width:3.5px;stroke-linejoin:round}
+#chart .unit{font-family:var(--ui);font-weight:600;font-size:17px;letter-spacing:.15px}
+#chart .tiny{font-size:13px;letter-spacing:1.25px}
+#chart .selectable{cursor:pointer;outline:none}
+#chart .selectable:is(:focus,:hover) .hit{fill:#ff706622;stroke:#ff8988}
+#chart .selectable.active .brackets{display:inline}
+#chart .brackets{display:none}
+#plotTop{display:flex;position:absolute;align-items:flex-start;justify-content:space-between;top:24px;left:25px;right:23px;z-index:3}
+#mission{border-left:2px solid var(--ice);padding-left:13px;text-shadow:0 2px 5px #01050e}
+#mission .eyebrow{color:#8de1e7;font-size:13px;letter-spacing:2.3px}
+#mission p{margin:6px 0 0;font-size:17px;font-weight:500;color:#f3f7fc}
+.mapButtons{display:flex;align-items:center;gap:5px}
+.mapButtons button,#zoom button{width:35px;height:35px;border:1px solid #405262a8;border-radius:5px;background:#0a131ec9;color:#c5d6e1}
+.mapButtons button:hover,#zoom button:hover,.mapButtons button.active{background:#143342;color:var(--ice);border-color:#528594}
+#zoom{z-index:3;position:absolute;bottom:22px;right:22px;display:flex;gap:3px;align-items:center}
+#zoom button{font:22px var(--mono)}
+#scale{position:absolute;left:27px;bottom:25px;z-index:3;align-items:flex-end;gap:14px}
+#scale .yard{display:block;height:7px;width:97px;background:linear-gradient(90deg,#a2cddc 1px,transparent 1px) 0 bottom / 24px 5px repeat-x;border-bottom:1px solid #a2cddc}
+#scale span:last-child{font:13px var(--mono);color:#c5d5df;transform:translateY(5px)}
+#viewControls{width:100%;display:flex;gap:5px;align-items:center;justify-content:center;padding-top:9px;color:var(--muted-foreground,#8ea1b3);font:500 12px var(--font-sans,system-ui)}
+#viewControls button{padding:5px 8px;border-radius:5px;border:1px solid transparent}
+#viewControls button:hover,#viewControls button.active{background:var(--secondary,#172635);border-color:var(--border,#344d65);color:var(--foreground,#c2e3f6)}
+#viewControls button:active{transform:translateY(1px)}
+#viewControls .icon{width:15px;height:15px}
+#viewControls .sep{width:1px;height:13px;margin:0 4px;background:currentColor;opacity:.4}
+#showcase.focus{max-width:500px}
+#showcase.focus #bridge{width:432px!important;grid-template-columns:432px}
+#showcase.focus #plot{display:none}
+@media(max-width:480px){#viewControls{gap:1px;font-size:11px}#viewControls button{padding:5px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main id="showcase">
+  <div id="viewport">
+    <div id="bridge">
+      <aside>
+        <header class="row apart">
+          <div class="brand row">
+            <svg viewBox="0 0 36 36" aria-hidden="true">
+              <g fill="none" stroke="#75e5ee" stroke-width="1.4">
+                <path d="M17 3a15 15 0 1 0 15 16" opacity=".7"/>
+                <path d="M26 11A10.5 10.5 0 1 1 12 9"/>
+              </g>
+              <path fill="#97f3ff" d="M6 25 17 15 31 4 21 19 17 30 16 20Z"/>
+              <circle cx="27" cy="28" r="2.2" fill="#bceaff"/>
+            </svg>LUMINAL
+          </div>
+          <div class="row">
+            <button class="iconbutton" id="sound" aria-label="Mute" title="Mute  ·  M" data-icon="sound"></button>
+            <button class="iconbutton" id="settings" title="Settings" aria-label="Settings" data-icon="gear"></button>
+            <button class="iconbutton" id="menu" title="Mission" aria-label="Mission" data-icon="menu"></button>
+          </div>
+        </header>
+        <section id="timeControls" aria-label="Flight clock">
+          <div class="row">
+            <time id="time">00:30:17</time><span id="state">PAUSED</span><div class="grow"></div>
+            <button id="run" class="key" title="Run or pause · Space" data-icon="play">Run</button>
+            <button id="next" class="key" title="Next event · N" data-icon="next">Next</button>
+          </div>
+          <div id="speeds">
+            <div id="rates" aria-label="Time compression">
+              <button data-rate="5">Auto</button><button data-rate="1">1×</button><button class="active" data-rate="10">10×</button><button data-rate="50">50×</button><button data-rate="100">100×</button><button data-rate="1000">1k×</button>
+            </div>
+            <button id="autoPause" class="active" aria-pressed="true"><i class="toggle"></i>Auto pause</button>
+          </div>
+        </section>
+        <section id="own">
+          <div>
+            <div class="row"><span class="green row" data-icon="ship"></span><span class="name">Zanzibar</span><span class="class">Cruiser</span></div>
+            <div class="stats">288 km/s <span class="sub"> · </span> 39 g <span class="sub"> · </span> EF 1.33×</div>
+            <div class="meter">Hull<div class="rail green"><i style="--amount:100%"></i></div><b>100%</b></div>
+            <div class="meter">Armour<div class="rail" style="color:#9abade"><i style="--amount:90%"></i></div><b>90%</b></div>
+            <div class="meter">Screens<div class="rail aqua"><i style="--amount:60%"></i></div><b>60%</b></div>
+          </div>
+          <div id="gauge" title="Heat is falling. Drive thrust is limited above 70%.">
+            <svg viewBox="0 0 110 110" aria-hidden="true">
+              <circle cx="55" cy="55" r="44" fill="none" stroke="#314456" stroke-width="8" stroke-dasharray="4 2.93" transform="rotate(135 55 55)" id="gaugeTicks"/>
+              <path fill="none" stroke="#ebad63" stroke-width="1" d="M29 80 A36 36 0 1 1 81 80" opacity=".28"/>
+            </svg>
+            <span class="number">72%</span><small>HEAT</small><span class="rate">−35 TW</span>
+          </div>
+        </section>
+        <section id="contact" aria-label="Selected contact">
+          <div class="row">
+            <span class="red row" data-icon="target"></span>
+            <strong class="name red" id="targetName">FF2</strong><span class="class" id="targetClass">Raider frigate</span>
+            <div class="grow"></div>
+            <button id="prevContact" class="cycle" data-icon="left" title="Previous contact" aria-label="Previous contact"></button>
+            <span id="count" class="mono sub" style="font-size:13px">2/3</span>
+            <button id="nextContact" class="cycle" data-icon="right" title="Next contact · C" aria-label="Next contact"></button>
+          </div>
+          <div class="detail">
+            <div class="metric"><label>Range</label><span id="range">18.4 ls</span></div>
+            <div class="metric"><label>Closing</label><span id="closing">354 km/s</span></div>
+            <div class="metric"><label>Last echo</label><span id="echo">19 s ago</span></div>
+          </div>
+        </section>
+        <section id="stations">
+          <nav id="tabs" aria-label="Station">
+            <button class="active" data-tab="Helm" data-icon="helm">Helm</button>
+            <button data-tab="Fire" data-icon="target">Fire</button>
+            <button data-tab="Systems" data-icon="sliders">Systems</button>
+            <button data-tab="Fleet" data-icon="fleet">Fleet</button>
+          </nav>
+          <div id="station"></div>
+        </section>
+        <footer id="log">
+          <button id="history"><span class="row eyebrow"><span data-icon="list" class="row"></span>Combat log</span><span class="row" data-icon="up"></span></button>
+          <div class="row"><span id="logTime">00:30:17</span><span id="logLine">FF2 resolved as a raider frigate.</span></div>
+        </footer>
+        <section id="drawer" hidden><div class="row apart"><h2 id="drawerTitle"></h2><button class="iconbutton" aria-label="Close" id="dismiss" data-icon="x"></button></div><div id="drawerContent"></div></section>
+      </aside>
+      <section id="plot" aria-label="Tactical plot">
+        <div id="scene">
+          <img src="saturn.png" alt="" id="sky">
+          <svg id="chart" viewBox="0 0 720 720" role="group" aria-label="Orbital chart of Saturn and tracks">
+            <defs>
+              <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+                <path d="M22 24h4m-2-2v4" fill="none" stroke="#99d0ec" opacity=".28" stroke-width=".85"/>
+              </pattern>
+              <radialGradient id="glow"><stop stop-color="#68ecdc" stop-opacity=".24"/><stop offset="1" stop-color="#45cce0" stop-opacity="0"/></radialGradient>
+              <linearGradient id="trail" x1=".5" y1="0" x2=".5" y2="1">
+                <stop stop-color="#eee9ac"/><stop offset=".3" stop-color="#ffa655" stop-opacity=".82"/><stop offset="1" stop-color="#d56731" stop-opacity="0"/>
+              </linearGradient>
+              <g id="friendly"><path d="M0-14 10 10 0 5 -10 10Z" fill="#8effc7" stroke="#0e251e" stroke-width="1.5"/>
+                <path d="M-4 2 0-1 4 2M-3-2 0-4 3-2" fill="none" stroke="#0c473c" stroke-width="1.5"/></g>
+              <g id="hostile"><path d="M0-12 8 8 0 4 -8 8Z" fill="#301a23" stroke="#ff8782" stroke-width="2"/>
+                <path d="M-4 3 0 0 4 3" fill="none" stroke="#ff8782" stroke-width="1.4"/></g>
+            </defs>
+            <rect width="720" height="720" fill="url(#grid)"/>
+            <g stroke="#8ab7c4" fill="none" stroke-width="1">
+              <circle cx="550" cy="552" r="246" opacity=".25"/>
+              <circle cx="550" cy="552" r="416" opacity=".3"/>
+              <circle cx="550" cy="552" r="582" opacity=".20"/>
+            </g>
+            <g id="ranges" transform="translate(261 397)" fill="none" stroke="#78c7d6">
+              <circle r="95" stroke-dasharray="2 6" opacity=".48"/>
+              <circle r="191" stroke-dasharray="3 7" opacity=".40"/>
+              <g id="ticks" opacity=".56"></g>
+              <path d="M-103 0h16M-199 0h16M103 0H87M199 0h-16M0-103v16M0-199v16M0 103V87M0 199v-16" opacity=".65"/>
+            </g>
+            <g id="route"></g>
+            <g transform="translate(122 513)">
+              <path d="M-60 37 0 0 116-58" fill="none" stroke="#79e8bd" stroke-dasharray="4 7" opacity=".5"/>
+              <use href="#friendly" transform="rotate(63) scale(.84)"/>
+              <text y="29" x="-12" class="unit" fill="#81e8b9">Tornado</text><text y="47" x="-12" fill="#90b4b6" font-size="13">Destroyer</text>
+            </g>
+            <g id="player" transform="translate(261 397)">
+              <circle r="58" fill="url(#glow)"/>
+              <circle r="23" fill="#0a1e2722" stroke="#8cfad6" opacity=".58" stroke-dasharray="31 5.13" transform="rotate(5)"/>
+              <g id="heading" transform="rotate(32)">
+                <path d="M-4 7 0 65 4 7Z" fill="url(#trail)"/>
+                <use href="#friendly" transform="scale(1.15)"/>
+              </g>
+              <text x="33" y="3" class="unit" fill="#93f1bf">Zanzibar</text>
+              <text x="33" y="22" font-size="13" fill="#9dbcbf">288 km/s</text>
+            </g>
+            <g id="tracks"></g>
+            <g transform="translate(221 297)">
+              <circle r="4" fill="#83bfc9"/><circle r="9" fill="none" stroke="#8ed0df" opacity=".45"/>
+              <text x="-15" y="4" text-anchor="end" class="tiny" fill="#8eb5bd">TITAN</text>
+            </g>
+            <g transform="translate(573 569)" opacity=".9">
+              <path d="M-5-9H6v11h-11Z M6 2l27 27h18" fill="none" stroke="#e8d0a8"/>
+              <text x="35" y="48" fill="#f2dec6" class="tiny">SATURN</text>
+            </g>
+          </svg>
+        </div>
+        <div id="plotTop">
+          <div id="mission"><span class="eyebrow">Sol &nbsp; / &nbsp; Relief</span><p>Keep the destroyer alive.</p></div>
+          <div class="mapButtons">
+            <button id="rings" class="active" data-icon="radar" aria-label="Range rings" title="Range rings"></button>
+            <button id="track" data-icon="locate" aria-label="Track own ship" title="Track own ship · T"></button>
+            <button id="fit" data-icon="fit" aria-label="Fit map" title="Fit map · F"></button>
+          </div>
+        </div>
+        <div id="scale" class="row"><span class="yard"></span><span id="scaleText">5 ls</span></div>
+        <div id="zoom"><button id="minus" aria-label="Zoom out">−</button><button id="plus" aria-label="Zoom in">+</button></div>
+      </section>
+    </div>
+  </div>
+  <nav id="viewControls" aria-label="Mockup view">
+    <button class="active" data-view="16:10">16:10</button><button data-view="16:9">16:9</button>
+    <span class="sep"></span>
+    <button data-view="panel" data-icon="panel">Panel detail</button>
+    <button id="reset" data-icon="reset">Reset</button>
+  </nav>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const icons={
+  sound:'M3 9h4l5-4v14l-5-4H3z M16 8a6 6 0 0 1 0 8 M19 5a10 10 0 0 1 0 14',
+  mute:'M3 9h4l5-4v14l-5-4H3z M17 9l5 6m0-6-5 6',
+  gear:'M10 2h4l.6 2.9 2.4 1.4 2.8-1 2 3.5-2.2 2v2.6l2 2.1-2 3.5-2.8-1-2.3 1.4L14 22h-4l-.5-2.6L7 18l-2.8 1-2-3.5 2.2-2.1v-2.7L2.2 8.6l2-3.4L7 6.3l2.4-1.4z M8.4 12a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0',
+  menu:'M3 6h18M3 12h18M3 18h18',play:'M6 3.5 20 12 6 20.5Z',pause:'M7 4h3v16H7z M14 4h3v16h-3z',
+  next:'M4 5l11 7L4 19zM19 5v14',left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',up:'M5 15l7-7 7 7',
+  ship:'M12 2 21 21 12 17 3 21Z M9 14l3-2 3 2',target:'M8 3H3v5m13-5h5v5m0 8v5h-5M8 21H3v-5 M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0',
+  helm:'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0 M16.5 7.5l-2.8 6.2-6.2 2.8 2.8-6.2z',
+  sliders:'M3 6h4m4 0h10M3 12h11m4 0h3M3 18h5m4 0h9M7 4v4h4V4zM14 10v4h4v-4zM8 16v4h4v-4z',
+  fleet:'M12 2l4 9-4-2-4 2z M5 12l4 9-4-2-4 2z M19 12l4 9-4-2-4 2z',
+  list:'M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13',
+  radar:'M17 4a9.5 9.5 0 1 0 3 3M14 7.5a5 5 0 1 0 2.5 2.5M12 12l9-9',
+  locate:'M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M12 1v6m0 10v6M1 12h6m10 0h6',
+  fit:'M3 9V3h6M15 3h6v6m0 6v6h-6M9 21H3v-6',x:'M5 5l14 14M19 5 5 19',
+  panel:'M2 4h20v16H2z M10 4v16',reset:'M3 5v6h6 M3.5 10A9 9 0 1 1 6 19',
+  course:'M3 18h5L17 6h4 M16 3h5v5',stop:'M5 5h14v14H5Z',jump:'M4 6l6 6-6 6M13 6l6 6-6 6',
+  ping:'M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0 M5 6a9 9 0 0 0 0 12M19 6a9 9 0 0 1 0 12',
+  decoy:'M12 2v20M2 12h20M5 5l14 14M5 19 19 5'
+};
+function icon(name){
+  return '<svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="'+icons[name]+'"'+(['play','pause'].includes(name)?' fill="currentColor"':'')+'/></svg>';
+}
+document.querySelectorAll('[data-icon]').forEach(b=>b.insertAdjacentHTML('afterbegin',icon(b.dataset.icon)));
+const NS='http://www.w3.org/2000/svg';
+let view='16:10';
+function resize(){
+  const panel=view==='panel';
+  const width=panel?432:view==='16:9'?1280:1152;
+  $('showcase').classList.toggle('focus',panel);
+  $('bridge').style.width=width+'px';
+  $('viewport').style.aspectRatio=width+'/720';
+  $('bridge').style.transform='scale('+($('viewport').clientWidth/width)+')';
+  document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));
+}
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;resize()});
+new ResizeObserver(resize).observe($('showcase'));
+resize();
+$('gaugeTicks').remove();
+for(let i=0;i<34;i++){
+  let tick=document.createElementNS(NS,'path');
+  tick.setAttribute('d','M55 7v9');tick.setAttribute('stroke-width','5');
+  tick.setAttribute('stroke',i<24?(i<18?'#79dfd4':'#ffc077'):'#344553');
+  tick.setAttribute('transform','rotate('+(-135+i*270/33)+' 55 55)');
+  $('gauge').querySelector('svg').appendChild(tick);
+}
+for(let i=0;i<72;i++){
+  $('ticks').insertAdjacentHTML('beforeend','<path d="M0 -191v'+(i%3?4:9)+'" transform="rotate('+i*5+')"/>');
+}
+const targets=[
+  {id:'FF1',type:'Raider frigate',range:'20.1 ls',closing:'241 km/s',echo:21,x:414,y:127,dx:-104,dy:72},
+  {id:'FF2',type:'Raider frigate',range:'18.4 ls',closing:'354 km/s',echo:19,x:535,y:244,dx:-78,dy:50},
+  {id:'DD1',type:'Raider destroyer',range:'22.7 ls',closing:'207 km/s',echo:23,x:582,y:380,dx:-104,dy:-24}
+];
+const actions=['Intercept','Flyby','Alongside','Standoff','Close','Coast'];
+const help=['Match velocity and hold at 1,000 km · I','Pass at speed then coast · 3','Match velocity one light-second alongside · 0','Hold at long range · 2','Close and match motion · 1','Cut thrust and keep velocity'];
+let selected=1,flying=1,order='Intercept',tab='Helm',sim=1817,rate=10,running=false,events=[],step=0,zoom=1;
+const modes={ECM:'Off',Screens:'Auto',Evade:'Auto',Active:'Off',Repair:'Auto',Radiators:'Closed'};
+function stamp(t){return [Math.floor(t/3600),Math.floor(t/60)%60,Math.floor(t)%60].map(n=>String(n).padStart(2,'0')).join(':')}
+function log(text){
+  events.unshift([stamp(sim),text]);
+  if(events.length>80)events.pop();
+  $('logLine').textContent=text;$('logTime').textContent=stamp(sim);
+}
+function route(){
+  const t=targets[flying],p=[261,397];
+  let x=t.x+t.dx, y=t.y+t.dy;
+  let label='MATCH',angle=Math.atan2(x-p[0],p[1]-y)*180/Math.PI;
+  let show=true;
+  if(order==='Alongside'){x+=15;y+=25;label='JOIN'}
+  if(order==='Standoff'){x=(x+261)/2;y=(y+397)/2;label='HOLD'}
+  if(order==='Close'){x-=15;y+=8;label='CLOSE'}
+  if(order==='Flyby'){x+=18;y-=7;label='PASS'}
+  if(order==='Coast'){x=355;y=277;label='COAST';show=false;angle=38}
+  if(order==='All stop'){x=293;y=346;label='STOP';show=false;angle=212}
+  let cx=265+(x-261)*.38,cy=y-38;
+  $('heading').setAttribute('transform','rotate('+Math.round(angle-23)+')');
+  const pass=order==='Flyby' ? `<path d="M${x} ${y}l127 31" stroke="#8ceaf6" stroke-dasharray="5 5"/>`:'';
+  $('route').innerHTML=`<g fill="none" stroke="#78e7fa">
+    <path opacity=".15" stroke-width="5" d="M261 397 Q${cx} ${cy} ${x} ${y}"/>
+    <path stroke-width="1.8" d="M261 397 Q${cx} ${cy} ${x} ${y}"/>
+    ${pass}
+    <g transform="translate(${x} ${y})">
+      <path d="M0-8 8 0 0 8-8 0Z" stroke-width="1.7" fill="#0c252e"/>
+      <path d="M-3 0h6M0-3v6"/>
+      <text x="-15" y="24" text-anchor="middle" class="tiny" fill="#9cf2ff">${label}</text>
+    </g>
+    ${show?`<path d="M${t.x} ${t.y}L${x} ${y}" stroke="#ff9c95" stroke-dasharray="5 5" stroke-width="1.4"/>`:''}
+  </g>`;
+}
+function select(i){
+  selected=(i+targets.length)%targets.length;
+  const t=targets[selected];
+  $('targetName').textContent=t.id;$('targetClass').textContent=t.type;
+  $('range').textContent=t.range;$('closing').textContent=t.closing;$('echo').textContent=t.echo+' s ago';
+  $('count').textContent=(selected+1)+'/3';
+  $('tracks').innerHTML=targets.map((v,k)=>{
+    let a=Math.atan2(v.dx,-v.dy)*180/Math.PI;
+    return `<g class="selectable ${selected===k?'active':''}" role="button" tabindex="0" aria-label="Select ${v.id}" data-track="${k}" transform="translate(${v.x} ${v.y})">
+      <path d="M${-v.dx} ${-v.dy}L0 0L${v.dx} ${v.dy}" stroke="#fa9997" opacity=".51" stroke-dasharray="2 5" fill="none"/>
+      <circle r="26" fill="transparent" class="hit"/>
+      <use href="#hostile" transform="rotate(${a})"/>
+      <path class="brackets" stroke="#ff8882" fill="none" stroke-width="1.8" d="M-9-21h-12v12 M9-21h12v12 M-9 21h-12v-12 M9 21h12v-12"/>
+      <text class="unit" x="32" y="0" fill="#ff9591">${v.id}</text>
+      <text x="32" y="18" font-size="13" fill="#ccadb3">${v.range}</text>
+    </g>`
+  }).join('');
+  document.querySelectorAll('[data-track]').forEach(g=>{
+    g.onclick=()=>select(+g.dataset.track);
+    g.onkeydown=e=>{if(e.key==='Enter')g.onclick()};
+  });
+  station();
+}
+function steer(name){
+  if(!['Coast','All stop'].includes(name))flying=selected;
+  order=name;tab='Helm';
+  log(order+(order==='Coast'||order==='All stop'?'':' → '+targets[flying].id)+' ordered.');
+  route();station();
+}
+function station(){
+  document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+  const target=targets[selected].id,underway=!['Coast','All stop'].includes(order);
+  const header=underway?order+' → '+targets[flying].id:order;
+  const next=underway && selected===flying?'ETA '+stamp(3696+flying*146-(order==='Flyby'?920:0)):'Orders → '+target;
+  const title=(a,b)=>`<div id="course" class="row"><span class="row aqua">${icon('course')}<b>${a}</b></span><span class="sub">${b}</span></div>`;
+  const grid=(items,type)=>`<div class="grid">${items.map((name,i)=>`<button data-action="${name}" class="key ${name===order && (selected===flying||!underway)?'active':''}" title="${type==='helm'?help[i]:name}">${name}</button>`).join('')}</div>`;
+  const links=`<div id="flightActions">
+    <button data-action="Ping">${icon('ping')}Ping</button>
+    <button data-action="Jump">${icon('jump')}Jump</button>
+    <button data-action="All stop">${icon('stop')}All stop</button>
+  </div>`;
+  let html='';
+  if(tab==='Helm') html=title(header,next)+grid(actions,'helm')+links;
+  if(tab==='Systems') html=title('Ship systems','Zanzibar')+`<div class="grid systems">${Object.entries(modes).map(([k,v])=>`<button data-action="${k}" class="key">${k}<small>${v}</small></button>`).join('')}</div>`;
+  if(tab==='Fire') html=title('Fire control → '+target,targets[selected].range)+grid(['LRM','Flechette','Beam','Auto','Direct','Hold'])+links;
+  if(tab==='Fleet') html=title('Fleet orders','Tornado · DD')+grid(['Screen','Close in','Engage','Free','Hold','Silent'])+links;
+  $('station').innerHTML=html;
+  document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>{
+    let action=b.dataset.action;
+    if(actions.includes(action)||action==='All stop')return steer(action);
+    if(action in modes){
+      let states=action==='Repair'?['Auto','Fight','Escape']:action==='Radiators'?['Closed','Open']:['Off','Auto'];
+      modes[action]=states[(states.indexOf(modes[action])+1)%states.length]; log(action+' · '+modes[action]);station();return;
+    }
+    b.parentNode.querySelectorAll('button').forEach(item=>item.classList.toggle('active',item===b));
+    log(action==='Ping'?'Ping sent. Awaiting echoes.':action==='Jump'?'Jump drive ready.':tab+' · '+action+' selected.');
+  });
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;station()});
+$('prevContact').onclick=()=>select(selected-1);$('nextContact').onclick=()=>select(selected+1);
+function play(flag){
+  running=flag;
+  $('run').innerHTML=flag?icon('pause')+'Pause':icon('play')+'Run';
+  $('state').textContent=flag?'RUNNING':'PAUSED';$('state').classList.toggle('playing',flag);
+}
+function onEvent(){
+  const sequence=['Tornado is closing on FF2.','New echo received from DD1.','Zanzibar is cooling.','FF1 changed course.'];
+  log(sequence[step++%sequence.length]);
+  if($('autoPause').classList.contains('active'))play(false);
+}
+$('run').onclick=()=>play(!running);
+$('next').onclick=()=>{sim+=60-sim%60;$('time').textContent=stamp(sim);onEvent();play(false)};
+$('autoPause').onclick=()=>{$('autoPause').setAttribute('aria-pressed',$('autoPause').classList.toggle('active'))};
+document.querySelectorAll('[data-rate]').forEach(b=>b.onclick=()=>{
+  rate=+b.dataset.rate;
+  document.querySelectorAll('[data-rate]').forEach(r=>r.classList.toggle('active',r===b));
+});
+setInterval(()=>{
+  if(!running)return;
+  let before=sim;
+  sim=Math.round((sim+rate/10)*10)/10;
+  if(Math.floor(before/60)<Math.floor(sim/60)){
+    if($('autoPause').classList.contains('active'))sim=(Math.floor(before/60)+1)*60;
+    onEvent();
+  }
+  $('time').textContent=stamp(sim);
+},100);
+function drawer(title,content){
+  $('drawerTitle').textContent=title;$('drawerContent').innerHTML=content;$('drawer').hidden=false;
+}
+$('dismiss').onclick=()=>$('drawer').hidden=true;
+$('history').onclick=()=>drawer('Combat log',events.map(([t,entry])=>`<div class="entry"><span>${t}</span>${entry}</div>`).join(''));
+$('menu').onclick=()=>{
+  drawer('Relief · Sol','<p>Defeat the raiders. Keep the destroyer Tornado alive.</p><button class="key" id="restart">Restart mockup</button>');
+  $('restart').onclick=()=>reset();
+};
+$('sound').onclick=()=>{
+  let mute=$('sound').classList.toggle('active');
+  $('sound').innerHTML=icon(mute?'mute':'sound');
+  $('sound').title=mute?'Unmute  ·  M':'Mute  ·  M';
+  $('sound').setAttribute('aria-label',mute?'Unmute':'Mute');
+};
+$('settings').onclick=()=>drawer('Display',`<label>Chart brightness<input type="range" min="35" max="130" value="${brightness}" oninput="setBrightness(this.value)"></label><p class="sub">Space · Run or pause &nbsp; / &nbsp; C · Cycle contact &nbsp; / &nbsp; F · Fit</p>`);
+let brightness=100;
+function setBrightness(v){brightness=v;$('sky').style.filter='brightness('+v+'%)'}
+function setZoom(z,track=false){
+  zoom=Math.min(1.85,Math.max(1,z));
+  $('scene').style.transformOrigin=track?'36.25% 55.15%':'50% 50%';
+  $('scene').style.transform=`translate(${track?99:0}px,${track?-37:0}px) scale(${zoom})`;
+  $('scaleText').textContent=+(5/zoom).toFixed(1)+' ls';
+  $('track').classList.toggle('active',track);
+}
+$('track').onclick=()=>setZoom(1.45,true);
+$('fit').onclick=()=>setZoom(1);
+$('plus').onclick=()=>setZoom(zoom+.2);
+$('minus').onclick=()=>setZoom(zoom-.2);
+$('rings').onclick=()=>$('ranges').style.display=$('rings').classList.toggle('active')?'':'none';
+function reset(){
+  sim=1817;step=0;events=[];order='Intercept';flying=1;tab='Helm';
+  Object.assign(modes,{ECM:'Off',Screens:'Auto',Evade:'Auto',Active:'Off',Repair:'Auto',Radiators:'Closed'});
+  $('time').textContent=stamp(sim);play(false);
+  if(!$('autoPause').classList.contains('active'))$('autoPause').click();
+  if(!$('rings').classList.contains('active'))$('rings').click();
+  if($('sound').classList.contains('active'))$('sound').click();
+  document.querySelector('[data-rate="10"]').click();$('dismiss').click();
+  setZoom(1);setBrightness(100);select(1);route();
+  events.push(['00:30:03','Tornado joined the formation.'],['00:29:44','New contact bearing.']);
+  log('FF2 resolved as a raider frigate.');
+}
+$('reset').onclick=reset;
+document.addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey||e.target.tagName==='INPUT'||e.repeat)return;
+  let key=e.key.toLowerCase();
+  if(key==='escape')return $('dismiss').click();
+  if(!$('drawer').hidden)return;
+  const controls={' ':'run',c:'nextContact',n:'next',f:'fit',t:'track',m:'sound'};
+  const orders={i:'Intercept',4:'Intercept',3:'Flyby',2:'Standoff',1:'Close',0:'Alongside'};
+  if(key==='c' && e.shiftKey){e.preventDefault();select(selected-1);return}
+  if(Object.hasOwn(controls,key)){e.preventDefault();$(controls[key]).click()}
+  if(Object.hasOwn(orders,key))steer(orders[key]);
+});
+reset();
+</script>
+</body>
+</html>

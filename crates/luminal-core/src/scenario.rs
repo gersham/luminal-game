@@ -192,8 +192,6 @@ pub fn transport_intercept_in_system(seed:u64,system:System)->World {
     world.probes_enabled=crate::params::PROBES_ENABLED;
     if !world.probes_enabled {for b in &mut world.bodies {b.probes=0;}}
     for id in [BodyId(0),BodyId(1),BodyId(2),BodyId(3)] {world.fit_point_defence(id);}
-    world.bodies[0].point_defence.as_mut().unwrap().rate_hz=0.5;
-    for id in [BodyId(1),BodyId(2)] {world.bodies[id.0 as usize].point_defence.as_mut().unwrap().rate_hz=0.2;}
     for id in [BodyId(1), BodyId(2)] {
         world.bodies[id.0 as usize].decoys=crate::params::DECOY_INVENTORY.value as u32;
         world.bodies[id.0 as usize].damage.hull=crate::damage::FRIGATE_HULL_HP;
@@ -280,6 +278,14 @@ static LAST_PLAY:Play=Play {
     flagship:ShipClass::Cruiser,bots:RAIDER_SIDE,player_class:false,inspect_protect:false,opposed_ship:None,opposed_bots:NO_SIDE,build:last_world,
 };
 
+static LIFELINE_PLAY: Play = Play {
+    name: "Lifeline", token: "lifeline", brief: "Three distress calls. One rescue ship.",
+    forces: "One unarmed picket on a rescue run",
+    detail: "A liner broke apart. Three lifeboats are running out of air. Bring at least two crews to the gate before it closes. Save all three for the All Hands commendation.",
+    flagship: ShipClass::Picket, bots: NO_SIDE, player_class: false, inspect_protect: false,
+    opposed_ship: None, opposed_bots: NO_SIDE, build: lifeline,
+};
+
 /// Player-facing situations. Identity is the catalog row, so a new scenario does not grow a match.
 #[derive(Clone,Copy)]
 pub struct Scenario(&'static Play);
@@ -301,8 +307,9 @@ impl Scenario {
     pub const Convoy:Self=Self(&CONVOY_PLAY);
     pub const Relief:Self=Self(&RELIEF_PLAY);
     pub const LastShip:Self=Self(&LAST_PLAY);
+    pub const Lifeline:Self=Self(&LIFELINE_PLAY);
     /// Card order on the startup screen.
-    pub const ALL:[Self;7]=[Self::Escort,Self::Raid,Self::HideAndSeek,Self::Armada,Self::Convoy,Self::Relief,Self::LastShip];
+    pub const ALL:[Self;8]=[Self::Escort,Self::Raid,Self::HideAndSeek,Self::Armada,Self::Convoy,Self::Relief,Self::LastShip,Self::Lifeline];
     fn play(self)->&'static Play {self.0}
     pub fn name(self)->&'static str {self.play().name}
     pub fn token(self)->&'static str {self.play().token}
@@ -339,28 +346,34 @@ impl Scenario {
     fn script(self,seed:u64,world:&World)->Vec<crate::world::events::Timed> {
         use crate::world::events::{Scripted,Timed};
         // The scenario is mixed in, or two scenarios on one seed would roll the same chances.
-        let mut rng=Rng::stream(seed,0x4556_4E54^self.token().bytes().fold(0u64,|hash,byte|hash.wrapping_mul(131).wrapping_add(byte as u64)));
+        let mission=self.token().bytes().fold(0u64,|hash,byte|hash.wrapping_mul(131).wrapping_add(byte as u64));
+        let mut rng=Rng::stream(seed,0x4556_4E54^mission);
         let mut hours=|from:f64,to:f64|3_600.0*(from+(to-from)*rng.uniform());
         let objective=world.objective.as_ref();
         let transport=|skip:Option<BodyId>|world.bodies.iter().enumerate().map(|(i,b)|(BodyId(i as u32),b))
             .find(|(id,b)|b.ship_class==Some(ShipClass::Transport) && Some(*id)!=skip).map(|(id,_)|id);
         let opponent=objective.and_then(|o|o.player).and_then(|id|world.body(id)).map(|b|if b.faction==ESCORT {RAIDER} else {ESCORT});
         let mut events=vec![];
+        // Keep the original time draw even on quiet days so the same seed still
+        // gives the same casualties. The new weather roll has its own stream.
+        if matches!(self.token(),"escort"|"raid"|"hide") {
+            let at=if self.token()=="hide" {hours(5.0,11.0)} else {hours(4.0,9.0)};
+            if Rng::stream(seed,0x464C_4152^mission).uniform()<0.2 {
+                events.push(Timed {at,kind:Scripted::Flare});
+            }
+        }
         match self.token() {
             "escort"=>{
-                events.push(Timed {at:hours(4.0,9.0),kind:Scripted::Flare});
                 let (at,chance)=(hours(3.0,8.0),hours(0.0,1.0)/3_600.0);
                 if chance<0.4 && let Some(id)=transport(None) {events.push(Timed {at,kind:Scripted::Casualty(id)});}
             }
-            "raid"=>events.push(Timed {at:hours(4.0,9.0),kind:Scripted::Flare}),
-            "hide"=>events.push(Timed {at:hours(5.0,11.0),kind:Scripted::Flare}),
             "armada"=>events.push(Timed {at:hours(12.0,16.0),kind:Scripted::Reinforcement {faction:None,class:ShipClass::Destroyer}}),
             "convoy"=>{
                 let (at,chance)=(hours(4.0,8.0),hours(0.0,1.0)/3_600.0);
                 // The second transport, so the one the scenario is scored on keeps its drive.
                 if chance<0.7 && let Some(id)=transport(objective.map(|o|o.protect)) {events.push(Timed {at,kind:Scripted::Casualty(id)});}
                 let (at,chance)=(hours(5.0,10.0),hours(0.0,1.0)/3_600.0);
-                if chance<0.3 {events.push(Timed {at,kind:Scripted::Flare});}
+                if chance<0.1 {events.push(Timed {at,kind:Scripted::Flare});}
             }
             "relief"=>{
                 let (at,chance)=(hours(6.0,9.0),hours(0.0,1.0)/3_600.0);
@@ -408,7 +421,7 @@ pub(crate) fn fit_combatant(world:&mut World,id:BodyId,class:ShipClass,screens:b
         b.beam_auto=class!=ShipClass::Picket;b.controllable=true;b.has_screen=true;
     }
     world.fit_point_defence(id);
-    {let pd=world.bodies[id.0 as usize].point_defence.as_mut().unwrap();pd.lasers=class.pd_lasers();pd.rate_hz=0.2;}
+    world.bodies[id.0 as usize].point_defence.as_mut().unwrap().lasers=class.pd_lasers();
     world.bodies[id.0 as usize].interceptor_battery=Some(crate::world::interceptor::Battery {rounds:class.interceptors(),launched:0,ready_at:0.0,status:"Ready"});
     if screens {
         world.set_screen(id,true).expect("combatant has screens");
@@ -429,7 +442,7 @@ fn fit_station(world:&mut World,id:BodyId) {
         b.damage.armour_max=500.0*ShipClass::Cruiser.protection();b.damage.armour=b.damage.armour_max;
     }
     world.fit_point_defence(id);
-    {let pd=world.bodies[id.0 as usize].point_defence.as_mut().unwrap();pd.lasers=ShipClass::Cruiser.pd_lasers();pd.rate_hz=1.0;}
+    world.bodies[id.0 as usize].point_defence.as_mut().unwrap().lasers=ShipClass::Cruiser.pd_lasers();
     world.bodies[id.0 as usize].interceptor_battery=Some(crate::world::interceptor::Battery {rounds:ShipClass::Cruiser.interceptors(),launched:0,ready_at:0.0,status:"Ready"});
     world.reset_platform_history(id);
 }
@@ -723,6 +736,36 @@ fn relief(seed:u64,system:System)->World {
     world.sample_arriving_light();
     world
 }
+fn lifeline(seed: u64, system: System, _: ShipClass) -> World {
+    use crate::world::rescue::Rescue;
+    let mut rng = Rng::stream(seed, 0x4c49_4645);
+    let angle = rng.uniform() * std::f64::consts::TAU;
+    // Open space between the inner worlds and giants in all four systems.
+    let origin = Vec2::new(angle.cos(), angle.sin()) * (3.0 * AU);
+    let craft = spec("Rescue", BodyKind::Ship, ESCORT, origin, 0);
+    let mut world = World::new(system, vec![craft], 0.0, seed);
+    let ship = &mut world.bodies[0];
+    let class = ShipClass::Picket;
+    ship.ship_class = Some(class);
+    ship.drive_limit = class.max_g() * crate::units::G0;
+    ship.thermal.capacity_scale = class.scale();
+    ship.thermal.capacitor_j = ship.thermal.capacitor_capacity();
+    ship.has_screen = false;
+    world.reset_platform_history(BodyId(0));
+    world.jumps_enabled = false;
+    world.probes_enabled = false;
+    let rescue = Rescue::new(origin, &mut rng);
+    world.objective = Some(Objective {
+        sensor_site: None, name: "rescue gate".into(), center: rescue.gate, radius: Rescue::RADIUS,
+        protect: BodyId(0), player: Some(BodyId(0)), defeat: None, prize: None, wipe: false,
+        defender: ESCORT, attacker: RAIDER, stance: Stance::Battle,
+        withdrawal_continues: false, extract: false, escape_at_center: false,
+        disengage_wins: false, prize_taken: false, escape_by: Some(Rescue::CLOSES),
+    });
+    world.rescue = Some(rescue);
+    world
+}
+
 fn last_ship(seed:u64,system:System)->World {
     let home=system.state(1,0.0).pos;
     let axis=open_axis(&system,seed,0x4C415354);
@@ -757,6 +800,30 @@ fn last_ship(seed:u64,system:System)->World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stellar_flares_are_occasional_and_keep_their_mission_windows() {
+        use crate::world::events::Scripted;
+        for scenario in Scenario::ALL {
+            let world = scenario.build(42, home_system());
+            let (rate, start, end) = match scenario.token() {
+                "escort" | "raid" => (0.2, 4., 9.),
+                "hide" => (0.2, 5., 11.),
+                "convoy" => (0.1, 5., 10.),
+                _ => (0., 0., 0.),
+            };
+            let mut count = 0;
+            for seed in 0..4096 {
+                for event in scenario.script(seed, &world) {
+                    if event.kind == Scripted::Flare {
+                        assert!((start..end).contains(&(event.at / 3600.)));
+                        count += 1;
+                    }
+                }
+            }
+            assert!((count as f64 / 4096. - rate).abs() < 0.025, "{scenario:?}: {count} flares");
+        }
+    }
+
     #[test]
     fn catalog_names_and_tokens_are_unique_and_each_scenario_builds() {
         let mut names=Vec::new();
@@ -874,7 +941,7 @@ mod tests {
     fn scenario_screen_fit_and_initial_posture() {
         let mut world=transport_intercept();
         for (i,b) in world.bodies.iter().enumerate() {
-            assert_eq!(b.point_defence.unwrap().rate_hz,match i {0=>0.5,1|2=>0.2,_=>1.0},"warships recharge each laser in five seconds; transport and station retain their rates");
+            assert_eq!(b.point_defence.unwrap().rate_hz,match i {0=>0.25,1|2=>0.1,_=>0.5},"transport, warship and station recharge rates");
             assert_eq!(b.interceptor_battery.unwrap().rounds,if b.kind==BodyKind::Station {20} else if b.magazine.iter().any(|n|*n>0) {40} else {30});
         }
         for id in [BodyId(0),BodyId(3)] {

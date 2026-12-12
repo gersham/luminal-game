@@ -7,7 +7,7 @@ Current implementation details and prototype limits: [Tactical refinement pass](
 ## 1. Product shape
 
 - **Top-down 2D real-time strategy**, native Linux desktop application.
-- The player commands one assigned ship, receiving allied sensor reports at light speed. Other platforms are autonomous. Opponents are bots. AI-versus-AI with an omniscient spectator is supported; replay remains planned.
+- The player commands one assigned ship, receiving allied sensor reports at light speed. Other platforms are autonomous. Opponents are bots. AI-versus-AI with an omniscient spectator and post-mission replay are supported.
 - **Solar-system map scale**: the strategic map covers roughly 10–50 AU around a star; zoom reaches down to km for encounters.
 - **Real time with time compression.** Engagements span hours of approach and sub-second terminal encounters. Only player controls change warp; no contact, damage or order event changes it automatically. The debugging scenario starts at 50×.
 - First milestone: the §15 experiment — a cruiser intercepting a transport before a departure region, with a defending frigate — playable, and runnable headless as comparable variants.
@@ -16,7 +16,9 @@ Current implementation details and prototype limits: [Tactical refinement pass](
 
 Player-facing terminology follows the **modern, post-WWII Royal Navy terminology principle** in GAME_MECHANICS.md, favouring contemporary usage. Shared track labels are formatted centrally through `ContactId` so map, orders, alerts and weapons use the same designation.
 
-The compact bottom command deck has four equal quarters: own commands/magazines, own status, target status, target orders. Each status quarter stacks hull, armour and screen-heat bars above grouped system chips, with a narrow vertical thrust gauge. Target heat is the last received active-echo report, not truth. Unknown target thrust stays unknown. A top-left control inset and transparent top-right eight-line fading combat log overlay the map. Bottom-left navigation shows speed/range/closure; bottom-right shows tactical scale or hovered-object details. No View As control is exposed. Unresolved contacts use T1; resolution changes the prefix to the configured class (FF1, BB1, CV1), preserving the contact number. CV for cruiser is the requested game convention, not a claim about real naval classification.
+The live deck occupies the left edge beside a square chart. The clock, Helm and Fire Control each have their own fixed region. Only the information area changes when switching between Overview, Systems, Fleet, Log, Settings and the contact report. Overflow scrolls within that area. The latest report stays at the foot of the deck. In Lifeline the unarmed ship uses four rescue cards. The debrief stacks the timeline and ledger in the same column.
+
+Ship readings come from the player's own view. Target damage comes from the last received echo. Unknown target thrust stays unknown. No View As control is exposed. Unresolved contacts use T1; resolution changes the prefix to the configured class (FF1, BB1, CV1), preserving the contact number. CV for cruiser is the requested game convention, not a claim about real naval classification.
 
 1. **The player is a `Mind`.** The player's map, contact list and telemetry are rendered from that faction's `Perception`, exactly as a bot would receive it. Only spectator mode renders truth.
 2. **No truth leaks through the `mind` boundary.** Bots, missile seekers, probes and the player UI consume `Perception`; nothing reachable from them can query world state.
@@ -99,7 +101,7 @@ The app drives the world with `world.advance_to(t_target)` each frame, where `t_
 
 - **Map:** top-down 2D vector graphics. Ships are arrows (along thrust, or velocity when coasting) with velocity-vector tails. Celestial bodies are drawn at true size with a minimum dot, with orbit lines, off-screen edge markers and sensor-shadow cones from the selected ship. Forecasts include gravity and mark predicted impacts. Log-scale zoom from 100 AU to km, pan, optional co-moving display frame (display-only; subtracts a common velocity).
 - **Overlays:** committed trajectories, velocity vectors, expanding light-front rings, and contact age rings capped at 40 px after one hour (display placeholders). Map labels omit numeric age; actual uncapped covariance remains available in contact details. In spectator mode, belief-versus-truth for any faction.
-- **Movement:** points use burn/flip/brake and hold in their celestial frame; celestial bodies use orbit guidance. Right-clicking a ship defaults to full-thrust flyby, then coasting after passage. A side-panel toggle changes the order to intercept and match velocity. Enemy guidance consumes faction tracks only.
+- **Movement:** points use burn/flip/brake and hold in their celestial frame; celestial bodies use orbit guidance. Right-clicking a friendly joins formation. A contact takes the current helm mode. The next destination and current order are separate from the designated weapon target. Enemy guidance consumes faction tracks only.
 - **Panels:** contacts and track quality, screen telemetry (temperature, stored energy, headroom, emission, cooling estimate), magazines, orders and rejection reasons, parameter provenance.
 - **Time controls:** pause, single-step to next event, warp, automatic warp drop on perceived events.
 

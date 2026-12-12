@@ -309,11 +309,12 @@ impl PlotFx {
         let cyan = Color32::from_rgb(140, 215, 255);
         let shimmer = |at: Pos2, field: f32, phase: f32| {
             if field <= 0.03 || !rect.contains(at) { return; }
-            fx::band(painter, at, 13.0, 19.0, cyan, 0.07 * field, |_| 1.0);
+            let radius = 16.;
+            fx::band(painter, at, radius-3., radius+3., cyan, 0.07 * field, |_| 1.0);
             // Three arcs turning slowly: a raised field, not a range ring.
             for arc in 0..3 {
                 let start = phase + arc as f32 * std::f32::consts::TAU / 3.0;
-                let points: Vec<Pos2> = (0..=10).map(|k| at + EVec2::angled(start + k as f32 * 0.085) * 16.0).collect();
+                let points: Vec<Pos2> = (0..=10).map(|k| at + EVec2::angled(start + k as f32 * 0.085) * radius).collect();
                 painter.add(Shape::line(points, Stroke::new(1.0, cyan.gamma_multiply(0.32 * field))));
             }
         };

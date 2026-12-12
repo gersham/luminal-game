@@ -208,7 +208,12 @@ mod tests {
         for scenario in Scenario::ALL {
             let world = scenario.build(42, home_system());
             let player = world.objective.as_ref().unwrap().player.unwrap();
-            assert!(world.bodies[player.0 as usize].decoys > 0, "{}: the player's ship carries decoys", scenario.name());
+            let ship = &world.bodies[player.0 as usize];
+            if scenario == Scenario::Lifeline {
+                assert!(!ship.armed && ship.decoys == 0, "the rescue picket is unarmed");
+            } else {
+                assert!(ship.decoys > 0, "{}: the player's ship carries decoys", scenario.name());
+            }
         }
         // Across seeds, every kind turns up somewhere and the timings differ.
         let all: Vec<Timed> = (0..40).flat_map(|seed| Scenario::ALL.into_iter().flat_map(move |s| s.build(seed, home_system()).script)).collect();

@@ -41,8 +41,14 @@ pub(super) struct Pulse {
 impl World {
     pub fn fit_point_defence(&mut self,id:BodyId) {
         if self.bodies[id.0 as usize].point_defence.is_some() {return;}
-        let lasers=self.bodies[id.0 as usize].ship_class.map_or(1,ShipClass::pd_lasers);
-        self.bodies[id.0 as usize].point_defence=Some(PointDefence {lasers,..Default::default()});
+        let body=&self.bodies[id.0 as usize];
+        let lasers=body.ship_class.map_or(1,ShipClass::pd_lasers);
+        let rate_hz=match (body.kind,body.ship_class) {
+            (BodyKind::Ship,Some(ShipClass::Transport)) => PD_RATE_HZ.value/2.,
+            (BodyKind::Ship,_) => PD_RATE_HZ.value/5.,
+            _ => PD_RATE_HZ.value,
+        };
+        self.bodies[id.0 as usize].point_defence=Some(PointDefence {lasers,rate_hz,..Default::default()});
         self.scheduler.schedule(self.time,Event::PointDefence(id));
     }
 
@@ -213,7 +219,7 @@ mod tests {
 
     #[test]
     fn real_local_sensor_cycle_launches_and_reports_interceptor() {
-        let mut w=fixture(BodyKind::Ship,6.0*LIGHT_SECOND);
+        let mut w=fixture(BodyKind::Ship,6.1*LIGHT_SECOND);
         w.bodies[0].interceptor_battery=Some(interceptor::Battery {rounds:20,launched:0,ready_at:0.0,status:"Ready"});
         w.fit_point_defence(BodyId(0));
         w.advance_to(10.0);
@@ -246,8 +252,7 @@ mod tests {
             w.fit_point_defence(BodyId(0));
             w.advance_to(12.0);
             assert_eq!(w.bodies[0].interceptor_battery.unwrap().launched,0);
-            if range<=3.0 {assert!(w.bodies[0].point_defence.unwrap().shots>0);}
-            else {assert_eq!(w.bodies[0].point_defence.unwrap().shots,0,"hold fire outside useful laser range");}
+            assert!(w.bodies[0].point_defence.unwrap().shots>0);
         }
     }
 
@@ -274,8 +279,9 @@ mod tests {
             assert!(w.combat_events(None).iter().any(|e|e.kind==CombatKind::PointDefence && e.pos.is_some() && e.aim.is_some()),
                 "friendly PD shot must carry source-to-target geometry");
             assert!(w.bodies[1].alive_at(w.time()));
-            // The weakened laser can miss its first shot; allow repeat fire.
-            w.advance_to(6000.0);
+            // This synthetic target never moves. Allow the slower battery
+            // several complete recharge windows, including misses.
+            w.advance_to(18_000.0);
             assert!(!w.bodies[1].alive_at(w.time()));
             assert!(!w.bodies[0].armed);
         }
@@ -295,7 +301,7 @@ mod tests {
         w.point_defence_cycle(BodyId(0));
         for _ in 0..10 {w.point_defence_cycle(BodyId(0));}
         assert_eq!(w.bodies[0].point_defence.unwrap().shots,1);
-        assert_eq!(w.bodies[0].point_defence.unwrap().ready_at[0],1.0);
+        assert_eq!(w.bodies[0].point_defence.unwrap().ready_at[0],10.0);
     }
     #[test]
     fn blocked_pulse_and_missed_pulse_do_not_kill() {
@@ -331,7 +337,7 @@ mod tests {
     #[test]
     fn unsaturated_pulses_accumulate_to_half_across_the_envelope() {
         for closing in [1000.0,10_000.0,30_000.0] {
-            let width=3.0*LIGHT_SECOND-5000.0;let rate=0.2;
+            let width=6.0*LIGHT_SECOND-5000.0;let rate=0.1;
             let shots=width/closing*rate;
             let p=pulse_probability(closing,5000.0,rate);
             assert!((1.0-(1.0-p).powf(shots)-0.5).abs()<1e-10);
@@ -339,7 +345,7 @@ mod tests {
     }
     #[test]
     fn coverage_ring_shrinks_when_interceptors_run_out() {
-        assert_eq!(defence_ring_radius(true,false),3.0*LIGHT_SECOND);
+        assert_eq!(defence_ring_radius(true,false),6.0*LIGHT_SECOND);
         assert!(defence_ring_radius(true,true)>defence_ring_radius(true,false));
         assert_eq!(defence_ring_radius(false,false),0.0);
     }

@@ -201,6 +201,8 @@ pub struct BodyView {
     pub avoidance: Avoidance,
     /// Cap on autopilot thrust, km/s² (infinite when unset).
     pub drive_limit: f64,
+    /// Acceleration available to the helm after drive, heat and damage limits.
+    pub navigation_accel: f64,
     pub magazine: [u32; 2],
     pub missile_ready_at: [f64; 2],
     pub missile_queued: [u32; 2],
@@ -360,13 +362,15 @@ pub struct View {
     pub system: System,
     /// The scenario goal, known to every side.
     pub objective: Option<Objective>,
+    /// Lifeboat clocks and transfers as known aboard the rescue ship.
+    pub rescue: Option<crate::world::rescue::Rescue>,
     /// Reports of arranged events that have reached this side, oldest first.
     pub notices: Vec<(f64,String)>,
     /// Debris fields. Public, like the ephemeris.
     pub debris: Vec<crate::world::terrain::DebrisField>,
     /// When the flare now dazzling this side's command ship ends. For the spectator, any flare now leaving the star.
     pub flare_until: Option<f64>,
-    /// False in Hide and Seek. The helm hides jump, and the drive will not spool.
+    /// When false the helm hides jump, and the drive will not spool.
     pub jumps_enabled: bool,
     /// Referee's verdict once the game is decided.
     pub outcome: Option<Outcome>,
@@ -745,6 +749,7 @@ impl LocalSession {
                     route:if b.autopilot.is_some_and(|a|a.order==Order::Route) {b.route.clone()} else {None},
                     avoidance: b.avoidance,
                     drive_limit: b.drive_limit,
+                    navigation_accel: b.max_accel().min(b.drive_limit),
                     magazine: b.magazine,
                     missile_ready_at: b.missile_ready_at,
                     missile_queued: b.missile_queued,
@@ -891,6 +896,7 @@ impl LocalSession {
             losses,
             system: w.system.clone(),
             objective: w.objective.clone(),
+            rescue: w.rescue.filter(|_| w.objective.as_ref().is_some_and(|o| visible(o.defender))),
             notices: w.notices(match role {Role::Faction(f)=>Some(f),Role::Spectator=>None}),
             debris: w.terrain.fields.clone(),
             flare_until: match role {

@@ -44,6 +44,7 @@ impl BeliefLog {
 }
 
 pub(crate) struct DebriefState {
+    pub rescue: Option<luminal_core::world::rescue::Rescue>,
     pub data: Debrief,
     pub playhead: f64,
     pub playing: bool,
@@ -60,7 +61,7 @@ const REPLAY_WALL_S: f64 = 45.0;
 impl DebriefState {
     pub(crate) fn new(data: Debrief, own: Option<FactionId>) -> Self {
         let speed = (data.end / REPLAY_WALL_S).max(1.0);
-        Self { data, playhead: 0.0, playing: true, speed, own, show_belief: true, honours: vec![] }
+        Self { data, playhead: 0.0, playing: true, speed, own, show_belief: true, honours: vec![], rescue: None }
     }
 
     pub(crate) fn advance(&mut self, wall_dt: f64) {
@@ -71,8 +72,9 @@ impl DebriefState {
 
     /// Frame every platform's path, rounds aside.
     pub(crate) fn framing(&self, rect: Rect) -> Option<Camera> {
-        let pts: Vec<Vec2> = self.data.paths.iter().filter(|p| p.kind != BodyKind::Missile)
+        let mut pts: Vec<Vec2> = self.data.paths.iter().filter(|p| p.kind != BodyKind::Missile)
             .flat_map(|p| p.samples.iter().map(|(_, pos)| *pos)).collect();
+        if let Some(r)=self.rescue {pts.push(r.gate);pts.extend(r.boats.map(|b|b.pos));}
         let first = *pts.first()?;
         let (lo, hi) = pts.iter().fold((first, first), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
         let size = hi - lo;
@@ -89,6 +91,7 @@ impl DebriefState {
     pub(crate) fn paint(&self, painter: &egui::Painter, cam: &Camera, rect: Rect, belief: &BeliefLog, wall: f64) {
         painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(2, 5, 10, 170));
         let now = self.playhead;
+        if let Some(r)=&self.rescue {lifeline::beacons(painter,cam,rect,r,now,wall,true);}
         let screen = |p: Vec2| to_screen(cam, rect, p);
         // A step no ship could make is a jump: break the line there.
         let jumped = |a: &(f64, Vec2), b: &(f64, Vec2)| (b.1 - a.1).length() > 1.5 * C * (b.0 - a.0).max(1.0);
@@ -178,14 +181,11 @@ impl DebriefState {
         }
     }
 
-    /// The bottom deck while the debrief is open: timeline, controls and the count.
+    /// The left panel while the debrief is open: timeline, controls and the count.
     /// Returns true when the player asks for the live plot back.
     pub(crate) fn deck(&mut self, ui: &mut egui::Ui, outcome: Option<&luminal_core::world::Outcome>) -> bool {
         let mut close = false;
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() * 0.46).max(420.0));
+        ui.vertical(|ui| {
                 let (title, col) = match (outcome, self.own) {
                     (Some(o), Some(f)) if o.winner == f => ("VICTORY", FRIEND),
                     (Some(_), Some(_)) => ("DEFEAT", DANGER),
@@ -196,29 +196,31 @@ impl DebriefState {
                     ui.label(egui::RichText::new(format!("T+ {} · {}", fmt_time(o.t), o.reason)).monospace().size(11.0).color(pal().text_muted));
                 }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Solid lines are where every ship really was. Amber is where your side believed the enemy to be, at the time.")
+                let explanation=if self.rescue.is_some() {"The trail follows your actual flight. Select a rescue below to review the approach."}
+                    else {"Solid lines trace each ship's path. Amber marks where your side believed the enemy was."};
+                ui.label(egui::RichText::new(explanation)
                     .size(11.0).color(pal().text_muted));
                 ui.add_space(8.0);
                 self.timeline(ui);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if tac_button(ui, if self.playing { "PAUSE" } else { "PLAY" }, EVec2::new(80.0, 26.0), pal().accent, self.playing, true).clicked() {
+                    if tac_button(ui, if self.playing { "PAUSE" } else { "PLAY" }, EVec2::new(67.0, 26.0), pal().accent, self.playing, true).clicked() {
                         if !self.playing && self.playhead >= self.data.end { self.playhead = 0.0; }
                         self.playing = !self.playing;
                     }
                     let base = (self.data.end / REPLAY_WALL_S).max(1.0);
                     for (label, factor) in [("½×", 0.5), ("1×", 1.0), ("4×", 4.0)] {
-                        if tac_button(ui, label, EVec2::new(46.0, 26.0), pal().accent, (self.speed - base * factor).abs() < 1e-6, true).clicked() { self.speed = base * factor; }
+                        if tac_button(ui, label, EVec2::new(39.0, 26.0), pal().accent, (self.speed - base * factor).abs() < 1e-6, true).clicked() { self.speed = base * factor; }
                     }
-                    if tac_button(ui, "BELIEF", EVec2::new(80.0, 26.0), BELIEF, self.show_belief, true)
+                    if self.rescue.is_none() && tac_button(ui, "BELIEF", EVec2::new(67.0, 26.0), BELIEF, self.show_belief, true)
                         .on_hover_text("Show where your side believed each enemy was").clicked() { self.show_belief = !self.show_belief; }
-                    close = tac_button(ui, "LIVE PLOT", EVec2::new(96.0, 26.0), pal().warm, false, true).clicked();
+                    close = tac_button(ui, "LIVE PLOT", EVec2::new(85.0, 26.0), pal().warm, false, true).clicked();
                 });
                 ui.add_space(8.0);
-                self.key_moments(ui);
-            });
-            ui.add_space(16.0);
-            ui.vertical(|ui| self.ledger(ui));
+                egui::ScrollArea::vertical().id_salt("replay_moments").max_height(160.).show(ui, |ui| self.key_moments(ui));
+                ui.add_space(10.);
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("replay_ledger").show(ui, |ui| self.ledger(ui));
         });
         close
     }
@@ -236,6 +238,14 @@ impl DebriefState {
             if let Some(t) = side.first_sighting {
                 p.line_segment([Pos2::new(x(t), bar.top() - 12.0), Pos2::new(x(t), bar.top())], Stroke::new(1.5, col));
                 p.text(Pos2::new(x(t), bar.top() - 13.0), egui::Align2::CENTER_BOTTOM, "◆", mono(8.0), col);
+            }
+        }
+        if let Some(r)=self.rescue {
+            for b in r.boats {
+                let t=b.rescued_at.unwrap_or(b.air_until);
+                if t>self.data.end {continue;}
+                let color=if b.rescued_at.is_some() {FRIEND} else {DANGER};
+                p.line_segment([Pos2::new(x(t),bar.top()-7.),Pos2::new(x(t),bar.bottom()+7.)],Stroke::new(2.,color));
             }
         }
         for m in &self.data.moments {
@@ -264,6 +274,12 @@ impl DebriefState {
         let own = self.own;
         let side = |f: FactionId| if Some(f) == own { "You" } else { "The enemy" };
         let mut moments: Vec<(f64, String, Color32)> = vec![];
+        if let Some(r)=self.rescue {
+            for b in r.boats {
+                if let Some(t)=b.rescued_at {moments.push((t,format!("{} crew aboard",b.name),FRIEND));}
+                else if b.air_until<=self.data.end {moments.push((b.air_until,format!("{} life support expired",b.name),DANGER));}
+            }
+        }
         for s in &self.data.sides {
             let col = if Some(s.faction) == own { FRIEND } else { ENEMY };
             if let Some(t) = s.first_sighting { moments.push((t, format!("{} had first word of the other side", side(s.faction)), col)); }
@@ -293,6 +309,16 @@ impl DebriefState {
     }
 
     fn ledger(&self, ui: &mut egui::Ui) {
+        if let Some(r)=self.rescue {
+            ui.label(egui::RichText::new("RESCUE LOG").monospace().size(15.).color(pal().accent));
+            for b in r.boats {
+                let status=if let Some(at)=b.rescued_at {format!("Aboard at T+ {} with {} of air left",fmt_time(at),fmt_age(b.air_until-at))}
+                    else if b.air_until<=self.data.end {"Life support expired".into()} else {"Left behind".into()};
+                ui.label(egui::RichText::new(format!("{}  ·  {status}",b.name)).size(14.).color(pal().text_hi));
+            }
+            for h in &self.honours {ui.label(egui::RichText::new(format!("★ {}  ·  {}",h.name(),h.citation())).color(BELIEF));}
+            return;
+        }
         let own = self.data.sides.iter().find(|s| Some(s.faction) == self.own);
         let them = self.data.sides.iter().find(|s| Some(s.faction) != self.own);
         let (Some(a), Some(b)) = (own.or(self.data.sides.first()), them.or(self.data.sides.get(1))) else { return };

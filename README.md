@@ -1,24 +1,69 @@
 # Luminal
 
+Command a ship across light-seconds and astronomical units. You see events when
+their light reaches you. The clock keeps running while you think, so use **Space**
+to pause and give orders, or **N** to skip ahead to the next report.
+
+### First flight
+
+Pick one of eight missions with **↑ / ↓**, change fleet and star system with
+**← / →**, then press **Enter**. Each mission has a bonus commendation. Hover
+the objective during flight to see the briefing and the conditions for that star.
+The mission room records victories, best times and commendations.
+
+Try **Lifeline** for a short first flight. A liner has broken up. Take an unarmed
+rescue ship to two of the three lifeboats and return through the gate within
+five hours. Each boat has its own air supply. Click a beacon or a flight card,
+or use **1–3** to send the ship and **4** to extract. The helm brakes on approach.
+Stay within 150,000 km at 80 km/s or slower for a full minute. Once two crews are
+aboard, decide whether to head home or risk the remaining time on the third crew.
+The replay shows when each transfer finished and how much air was left.
+
+- Hold **G** over the map to preview a course. Blue shows the approach and
+  amber marks braking. Right-click while holding **G** to fly to that point.
+  The estimate assumes current drive power. Later turns, heat and avoidance
+  can change the actual arrival time.
+- Use **C** and **Shift+C** to cycle through live contacts in either direction.
+  **F** frames the map and **T** tracks your ship.
+- **Auto Pause** is optional. It stops on a newly located contact after losing
+  all positions, a new missile threat, first hull damage, heat reaching 90%,
+  or a crew boarding or running out of air. **Space** resumes.
+- **Esc** opens the mission room and freezes the current game. Press **Esc**
+  again to return. Deploying starts a fresh sortie. To try the same map again,
+  open the gear menu and choose **Retry Same Map**. During jump selection, **Esc** first
+  cancels the jump cursor.
+
 ### Sound
 
-The client includes subtle generated interface, sensor, launch, beam, impact,
-explosion and alert effects, plus a beatless space-operatic ambient loop.
-The top-left inset has separate effects/music volume sliders and a global
-mute. Defaults are deliberately quiet (35% effects, 25% music). Combat sounds
-follow the player's light-delayed picture and are throttled in real time at
-high simulation speeds. Audio hardware is optional; the game works silently
-if no output device is available. Linux source builds require ALSA development
-headers (`alsa-lib` on Arch, `libasound2-dev` on Debian/Ubuntu).
+Switch fleets with **← / →** in the mission room to hear each score. Hover
+over a fleet tab or the music slider to see the track name.
+
+| Fleet | Score | Sound |
+| --- | --- | --- |
+| Luminal | Drift | Glass notes and bowed strings over a slow synth swell |
+| Grim Dark | Iron Litany | Pipe organ, answering choirs, bells and heavy drums |
+| Imperium | The Meridian Run | A horn call, plucked strings and a rolling 12/8 march |
+| Culture | The Long Afternoon | Floating chords, breathy reeds and a five-beat harp pattern |
+
+The music crossfades between fleets. Each score keeps its place when you
+deploy, retry or resume. Movement and danger bring in extra layers. Heat
+and dwindling air raise the pulse, while docking and pause ease it back.
+Separate cues mark departure, crew transfers, victory and defeat. Sounds
+follow the light-delayed picture and are throttled at high simulation speeds.
+
+Press **M** to mute or open **Settings** beside the flight clock to set effects
+and music separately. Defaults are 35% and 25%. The game runs silently if no
+audio device is available. Linux source builds require ALSA development headers
+(`alsa-lib` on Arch, `libasound2-dev` on Debian/Ubuntu).
 
 ### Jump drives
 
-Destroyers, cruisers and battleships have a **JUMP DRIVE** helm button. Select it,
+Destroyers, cruisers and battleships have a double-chevron **Jump** control at Helm. Select it,
 then left-click any destination within 50 AU of the central star; the map switches to a crosshair.
 Escape or right-click cancels destination selection. A jump spools for one simulation
 hour, with a blinking triangle and countdown. During spooling, thrust, evasion,
-screens, beam weapons and PD lasers are disabled. **CANCEL JUMP** aborts the spool;
-screens rebuild from zero under their existing control mode, and accumulated heat remains.
+screens, beam weapons and PD lasers are disabled. **Cancel** aborts the spool.
+Screens rebuild from zero under their existing control mode, and accumulated heat remains.
 Missiles and interceptor missiles remain usable during the spool. The jump drive
 is a damageable installed component: damage or destruction prevents use, and a
 jump-drive or power failure aborts an active spool. Repair permits a fresh spool.
@@ -52,12 +97,12 @@ and fuel; launching aft into a closing pursuer benefits from relative motion.
 | Propulsion budget | 55,000 km/s | 40,000 km/s |
 | Reactor lifetime | 120 min | 22 min |
 | Terminal acquisition | 0.1 AU | 0.04 AU |
-| Hit energy | 0.3 PJ | 0.25 PJ |
-| Launcher cycle | 10 s | 5 s |
+| Hit energy | 0.3 PJ | 0.175 PJ |
+| Launcher cycle | 60 s | 30 s |
 
 A stationary LRM shot at 1.4 AU boosts over approximately 0.4 AU, coasts over
 0.9 AU and powers through the final 0.1 AU, taking about 107 minutes. Its baseline
-hit roll is 75% before uncertainty, ECM and defence. SRMs have no cruise phase.
+hit roll is 37.5% before uncertainty, ECM and defence. SRMs have no cruise phase.
 Range circles are nominal envelopes: inherited velocity, target motion, fuel and
 reactor expiry determine actual reach. Fuel figures are acceleration integrals,
 not instantaneous speeds; ordinary flight remains relativistic.
@@ -69,10 +114,13 @@ Operational passive or active sensors identify ships inside the 0.14 AU SRM
 envelope regardless of cold signature or ECM; reports still obey light delay.
 Pings automatically resolve LRMs within their effective detection radius once
 the echo returns, and extend ship resolution from 1 AU to 2 AU at full sensor
-strength. A fresh resolved ship/station echo supplies missile fire control:
-90% of the remaining hit-roll failure chance is removed (75% becomes 97.5%).
-Support lasts 60 seconds after receipt and fades over 15 seconds. The weapon
-card marks supported estimates with PING. A ping loud enough to localize
+strength. A fresh resolved ship or station echo recovers 90% of the remaining
+miss chance before the outer range penalty. The final multiplier is
+`1 / (1 + (range / nominal_range)^4)`. At half range it retains 94% of the
+roll. At the range circle it retains half, even with support. An ideal LRM
+at its circle rolls 37.5% without support or 48.75% with a fresh echo.
+Support lasts 60 seconds after receipt and fades over 15 seconds. Fire Control
+marks supported estimates with PING. A ping loud enough to localize
 hands the listener a firing solution on the transmitter and not its class.
 Farther out the same pulse is only a bearing.
 
@@ -89,11 +137,11 @@ share one class loadout table in `ShipClass::missile_fit`.
 
 | Class | SRM rounds / launchers | LRM rounds / launchers |
 |---|---:|---:|
-| Picket | 20 / 1 | — |
-| Frigate | 12 / 1 | 10 / 1 |
-| Destroyer | 24 / 4 | 18 / 3 |
-| Cruiser | 24 / 6 | 36 / 6 |
-| Battleship | 48 / 12 | 48 / 8 |
+| Picket | 24 / 1 | — |
+| Frigate | 14 / 1 | 12 / 1 |
+| Destroyer | 24 / 4 | 21 / 3 |
+| Cruiser | 30 / 6 | 42 / 6 |
+| Battleship | 60 / 12 | 56 / 8 |
 
 Full salvos are dangerous to ships with exhausted interceptor magazines; see
 [salvo calibration](calibration/exhausted-defences.md) for controlled trials.
@@ -125,22 +173,13 @@ The combat log reports observed ship destruction (including the player's ship),
 but suppresses missile/interceptor destruction messages. Enemy reports arrive
 only after light travel and require a classified ship contact.
 
-A native, top-down space-combat prototype about fighting across light-seconds and
-astronomical units. Command a frigate, hunt uncertain contacts, launch missiles,
-and manage a ship that can lose individual systems before its hull gives out.
-
-Information travels at light speed: the map shows what your ship has observed,
-not an omniscient live view. Long-range contacts may be bearings only; active
-pings improve the picture but reveal your presence.
-
 **Status:** an actively changing playtest, developed and tested on Linux.
 Balance and interface details are experimental.
 
 The game stamp is CalVer `YY.MM.SERIAL` (UTC). A clean checkout of tag `vYY.MM.N`
 reports that version. `N` starts at 1 each month, so the first September 2026
 release is `v26.09.1`. Every other tree, including local edits, reports
-`YY.MM.0-dev`. The startup screen, the tactical panel, `logs/latest.log`, and
-`--version` show the stamp beside the git commit. Cargo keeps the workspace
+`YY.MM.0-dev`. The mission room shows the stamp. See `logs/latest.log` or `--version` for the commit. Cargo keeps the workspace
 package version at `0.1.0` because a zero-padded month is not valid semver;
 the stamp is applied when the binary is built.
 
@@ -169,8 +208,8 @@ Galilean moons, Titan/Rhea/Iapetus, Titania/Oberon, and Triton. Sizes and orbita
 distances are rounded real-world values, with simple coplanar circular orbits
 for flavour—not a precision ephemeris. A shared randomized starting epoch sets
 their phases. All celestial positions remain frozen throughout the scenario;
-ships still experience gravity and can orbit them normally. Restart reshuffles
-the layout. Set `LUMINAL_SEED=42` when launching to reproduce a particular game;
+ships still experience gravity and can orbit them normally. Deploy again from the mission room to reshuffle
+the layout. Retry keeps the same seed. Set `LUMINAL_SEED=42` when launching to reproduce a particular game;
 the seed is also written to `logs/latest.log`.
 
 ### Build
@@ -227,7 +266,7 @@ Windows and macOS installation have not been validated.
 
 ## Playing
 
-The scenario gives you control of the escort frigate. A transport heads for its
+In **Escort** you command a destroyer. A transport heads for its
 departure region, an enemy warship threatens it, and an allied lunar station is
 present. Other platforms are autonomous. Probes are currently disabled. The lunar
 station has passive, active, and direction-finding sensors, with autonomous active
@@ -249,22 +288,24 @@ The escort wins when the transport escapes or the raider is destroyed; the
 raider wins if the transport is destroyed first.
 The transport has 25 g nominal acceleration, one quarter of a warship's 100 g.
 
-The playtest starts on **AUTO speed**, tracking your selected ship with the transport
+Escort starts on **AUTO speed**, tracking your selected ship with the transport
 selected and an escort order. Without a localized enemy it joins 1 LS alongside;
-with one, it screens up to 10 LS toward the nearest received enemy position. Use the top-left controls to pause, change speed, fit
-the map, or restart. AUTO smoothly ranges from 5× at 1 LS through 10× at 10 LS,
+with one, it screens up to 10 LS toward the nearest received enemy position. Use the clock above
+the ship readout to pause or change speed. Fit and Track sit in the map's upper
+right corner. The gear opens flight settings and Retry Same Map.
+AUTO smoothly ranges from 5× at 1 LS through 10× at 10 LS,
 50× at 0.1 AU and 300× at 1 AU to 1000× at 2 AU. It uses the nearest received
 enemy track, allowing for uncertainty and two wall-seconds of projected closure.
 Bearing-only search uses 100×; no contacts uses 1000×. Acceleration is gradual,
 deceleration quicker, and pause freezes the speed. AUTO ramps from 5× at startup.
 Selecting 1×, 10×, 50×, 100× or 1000× switches to manual speed; combat events
-never override manual speed. Restart restores AUTO.
+do not change manual speed. Retry restores AUTO.
 
 | Control | Action |
 | --- | --- |
 | Space | Pause / resume |
 | F / FIT | Fit the map |
-| T | Track your frigate (default), smoothly auto-zooming to include the selected ranged target |
+| T | Track your command ship (default), smoothly auto-zooming to include the selected ranged target |
 | L / S | Queue an LRM / SRM at the designated contact (same launch gates as buttons) |
 | Shift+L / Shift+S | Queue all remaining LRMs / SRMs at that target; normal launch intervals still apply |
 | P | Active sensor ping |
@@ -272,6 +313,12 @@ never override manual speed. Restart restores AUTO.
 | A | Toggle automatic active pinging: Off / Auto |
 | 1 / 2 / 3 | Close / Standoff / Flyby |
 | 0 | Alongside |
+| I / 4 | Intercept and match velocity |
+| C / Shift+C | Cycle contacts forward / backward |
+| Hold G | Preview a destination and right-click to fly there |
+| N | Advance to the next event or stop advancing |
+| Esc | Cancel jump selection, or open / leave the mission room |
+| M | Mute / unmute |
 | Drag with left or middle mouse button | Pan; cancels ship tracking |
 | Mouse wheel | Zoom |
 | Right-click a friendly | Escort: join 1 LS alongside, or screen up to 10 LS toward the nearest detected enemy |
@@ -281,22 +328,32 @@ never override manual speed. Restart restores AUTO.
 | Right-click empty space / celestial | Fly to the point / orbit the body |
 | Hover an object | Inspect details |
 
-The bottom deck contains weapon controls, your ship's condition, a central
-Ping/EF/system-control stack, the target's last observed condition, and manoeuvre orders.
+The chart stays square in flight, rescue and replay. In combat, the clock,
+Helm and Fire Control stay on the left as you switch stations. **Overview**
+shows ship and contact readings. Select your ship readout for **Systems**
+or select a contact readout for its latest damage report. **Fleet** includes
+wing orders, probes, surrender and any mission-specific withdrawal.
+Click the latest report or choose **Log** to read earlier reports.
 
-Right-click a friendly to join a formation 1 LS to the nearer side of its current
-course. This restores full drive authority for the approach, then matches its
-reported burn while correcting formation drift. The orders panel shows the
-movement destination, separation and status. The helm modes are mutually exclusive;
-selecting a mode updates the current movement order without changing the weapon
-target. ALONGSIDE also works on enemies using the received sensor estimate,
-coasting if the track is lost. Routes and destinations display navigation progress.
-COAST cancels the order. Selecting another weapon target never redirects the helm.
+Hover a helm icon for its name and shortcut. From left to right the commands
+are Intercept, Flyby, Alongside, Standoff, Close, Coast and All Stop. Ping,
+Decoy and Jump sit below. The firing arrow orders a volley. A clock in its
+place means the next volley will wait for reload. **Cancel** releases the
+queued rounds. Hover a weapon row for the detailed estimate.
 
-Yellow rear vectors show burn strength: 120g is four ship-icon lengths, fading
-out toward the tip. Automatic zoom waits ten seconds after manual zoom and eases
-changes over roughly ten seconds of real time. Manual ping sweeps hold the
-current autozoom until the sweep finishes; manual zoom remains available.
+Left-click a ship or use **C** to select a contact. The **ORDER →** line under
+Helm shows the destination of your next manoeuvre. The line above it shows what
+the pilot is flying now. Selection alone leaves that course intact. A helm
+button or key sends the order to the ship on the **ORDER →** line.
+
+Right-click a friendly to join its formation. Right-click a ranged contact
+to fly toward it using the current mode. Both map orders leave your inspected
+target alone and set the destination for subsequent helm commands.
+**Coast** cancels the order and preserves velocity. **All Stop** brakes.
+
+Your ship uses the same arrow and class chevrons as the fleet at every zoom
+level. The plume shows burn strength, reaching 60 pixels at 120 g. Manual zoom
+holds for ten seconds before automatic zoom eases back in.
 
 Shift+right-click a series of map positions to draw a flight curve. You can pause
 while plotting. The ship follows it as closely as acceleration and collision
@@ -319,8 +376,8 @@ thrust replaces the route; adding points preserves your weapon target.
   Absorbed damage and a small idle load heat the shared reservoir.
 - **LRM / SRM:** click to queue a launch. Long-range nuclear proximity missiles
   allow speculative bearing-only shots; short-range kinetic missiles need a
-  resolved target. Launch intervals are 10 s and 5 s respectively.
-  The line below each button estimates hit chance before enemy defences.
+  resolved target. The banks reload independently in 60 and 30 game seconds.
+  Each row estimates hit chance before enemy defences.
 - **Main beam AUTO / DIRECT / HOLD:** automatic engagement, directed engagement
   of the selected contact, or cease fire. Point defence operates automatically.
 
@@ -329,7 +386,8 @@ thrust replaces the route; adding points preserves your weapon target.
 | Order | Behaviour |
 | --- | --- |
 | ALONGSIDE | Escort a friendly, screening detected enemies up to 10 LS; otherwise match alongside at 1 LS |
-| FLYBY | Accelerate for a high-speed pass without matching velocity |
+| INTERCEPT | Follow a fresh bearing. With a position fix, brake and match velocity at 1,000 km |
+| FLYBY | Account for the other ship’s motion, make one fast pass, then coast |
 | STANDOFF | Keep 15% beyond SRM range while LRMs remain; then 15% beyond beam range |
 | CLOSE | Brake into beam range (2 LS) and match motion |
 
@@ -337,8 +395,10 @@ Standoff updates automatically when the last LRM is fired. Close and Standoff
 use received range estimates, conservative braking and a continuous 3% station
 band to avoid chasing small sensor corrections. Without a usable position they
 coast. Automatic evasion remains a System Modes toggle and resumes the standing
-order afterward. Number keys 0/1/2/3 select Alongside/Close/Standoff/Flyby.
-Empty LRM and SRM magazines disappear from the fire-control list.
+order afterward. A fresh bearing is enough to start Intercept. The other four
+orders need a position. An existing order coasts if the track goes stale and
+resumes when a new report arrives. A completed Flyby stays complete.
+Fitted banks keep their positions in Fire Control when empty. Their range rings disappear.
 
 ### Damage and information
 
@@ -453,25 +513,21 @@ rights.
 Speeds above 0.01c display as fractions of light speed. All physical trajectories
 are limited to 0.99c, including coasting and weapon courses; continued thrust at
 the cap can turn the ship without accumulating excess momentum.
-Flyby burns directly toward the estimated target at full available thrust without
-approach braking. Evade prioritizes the earliest incoming missile's predicted
+Flyby uses the received course to estimate a meeting point and makes a single
+pass at full available thrust without approach braking. Evade prioritizes the earliest incoming missile's predicted
 close approach and burns laterally at maximum available thrust, continually
 reassessing threats until none remain, then coasting. It uses received tracks.
 Beam effects connect displayed shooter and target positions. Point-defence lasers
-engage inside 3 LS and fire repeatedly. Per-pulse odds are calibrated to about
+engage inside 6 LS and fire repeatedly. Per-pulse odds are calibrated to about
 50% cumulative interception over a full unsaturated approach, using observed
 closing speed and the fitted battery cadence. Warship mounts recharge every
-five seconds; larger batteries handle more simultaneous threats. Partial
+ten seconds. Larger batteries handle more simultaneous threats. Partial
 coverage, saturation, heat and damage reduce interception. Both SRMs and LRMs
 can be engaged before their respective burst ranges.
-The escort scenario ends in defeat if the player's frigate is destroyed, and in
-victory if the raider is destroyed. Transport arrival or destruction alone does
-not end this scenario.
-
 ### Shared heat and radiators
 
-Ships store heat in joules. The center command panel shows whole-number SI units
-(J, kJ, MJ, GJ, TJ, PJ, EJ and larger) beside the current emissivity factor.
+Overview shows heat as a percentage and net heat flow under the dial.
+Hover over the ship readout for stored heat and remaining rated burn time.
 Internal energy accounting retains fractional joules.
 
 Drive heat is quadratic in actual thrust: a 100% burn generates 100 times the heat
@@ -536,11 +592,11 @@ navigation thruster vector. Hull-mounted spinal fire must wait for alignment.
 
 | Class | Hull | Armor | SRM / LRM magazine | SRM / LRM launchers | Interceptors | Max G | Turn |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Picket | 500 | 250 | 20 / 0 | 1 / 0 | 2 | 150 | 5s |
-| Frigate | 1000 | 500 | 12 / 10 | 1 / 1 | 40 | 120 | 10s |
-| Destroyer | 2000 | 1000 | 24 / 18 | 4 / 3 | 80 | 100 | 20s |
-| Cruiser | 4000 | 2000 | 24 / 36 | 6 / 6 | 80 | 70 | 35s |
-| Battleship | 8000 | 6000 | 48 / 48 | 12 / 8 | 120 | 50 | 60s |
+| Picket | 500 | 250 | 24 / 0 | 1 / 0 | 2 | 150 | 5s |
+| Frigate | 1000 | 500 | 14 / 12 | 1 / 1 | 40 | 120 | 10s |
+| Destroyer | 2000 | 1000 | 24 / 21 | 4 / 3 | 80 | 100 | 20s |
+| Cruiser | 4000 | 2000 | 30 / 42 | 6 / 6 | 80 | 70 | 35s |
+| Battleship | 8000 | 6000 | 60 / 56 | 12 / 8 | 120 | 50 | 60s |
 
 Pickets have no offensive beam. Battleships add a 120-second spinal mount with
 10 times its main beam energy (3 PJ), a 60 LS envelope (10 times the nominal beam band),
@@ -552,7 +608,9 @@ needed to fire their 3 PJ spinal pulse. Large ships scale their thermal and scre
 frigate screen capacity and eight times the heat reservoir.
 
 Each missile button queues a volley. Available launchers fire together, centered
-on the firing bearing with 1 LS separation. Reload is 5s for SRM / 10s for LRM.
+on the firing bearing with 1 LS separation. The first volley is immediate.
+Each bank then reloads for 30 seconds (SRM) or 60 seconds (LRM). The
+opposing captain reassesses the target after each reload.
 Damaged launcher banks halve volley size, rounded up; reload cadence is unchanged.
 SRM and LRM banks have independent damage states. Queued volleys reserve rounds;
 if damage reduces a queued volley, its unused reservation returns to the magazine.
@@ -574,7 +632,7 @@ Resolved launchers reveal missile and interceptor launches immediately. Once eit
 it remains tracked for its live flight; this gameplay exception does not expose its seeker reports.
 
 Point-defence laser batteries scale by class: Picket 1, Frigate 2, Destroyer 4,
-Cruiser 6, Battleship 8. Each warship laser fires once per five seconds with an independent recharge
+Cruiser 6, Battleship 8. Each warship laser fires once per ten seconds with an independent recharge
 clock. Each laser stays assigned to one locally detected missile through reload,
 prioritizing the closest unassigned threat when it becomes free. Larger batteries
 therefore defend against more simultaneous arrivals. Every shot adds
@@ -582,7 +640,7 @@ heat, and heat dumping, thermal limits, and subsystem damage still constrain fir
 
 ### Fire-control solutions
 
-The full-height fire-control panel shows separate LRM, SRM and beam cards.
+Fire Control keeps separate rows for each fitted missile type and the beam.
 Missiles show estimated hit chance before defence/ECM, arrival time, energy per
 hit, available ammunition, effective volley size, queue and reload status.
 Beams show predicted coupled energy, coupling fraction and transverse aim
@@ -625,10 +683,10 @@ for behavior, screenshots, regression coverage and the 20-mission survey.
 
 ### Fleet vocabulary
 
-The startup screen uses selectable WWII-style naval recognition cards with live
-class stats. Choose Luminal, Grim Dark, Imperium or Culture vocabulary
-before deploying. Each launch randomly preselects a theme and combat class. Theme choices change vocabulary and the physical star system; ship fits and
-weapon rules remain identical, while travel geometry and gravity differ. Choices survive scenario restart.
+Choose Luminal, Grim Dark, Imperium or Culture in the mission room.
+Each fleet has its own cover art, score and [system starfield](assets/sky/README.md). A fleet changes names,
+the star system, travel geometry and gravity. All four use the same ship fits
+and combat rules. Retry preserves the fleet and map.
 See [theme vocabulary and future styling ideas](docs/THEMES.md).
 For previews, `LUMINAL_THEME=Culture` selects a vocabulary and
 `LUMINAL_SHIP_SELECT=1` includes startup in the screenshot workflow.

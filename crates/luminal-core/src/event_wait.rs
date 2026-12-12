@@ -6,6 +6,7 @@ use crate::world::jump::JumpState;
 
 #[derive(PartialEq)]
 struct Picture {
+    lifeboats: Option<[crate::world::rescue::Status; 3]>,
     contacts:Vec<(ContactId,DetectionLevel)>,
     ships:Vec<(BodyId,[Condition;System::COUNT],u8)>,
     combat_at:f64,
@@ -14,6 +15,7 @@ struct Picture {
 impl Picture {
     fn from(v:&View)->Self {
         Self {
+            lifeboats: v.rescue.map(|r| r.boats.map(|b| b.status(v.time))),
             contacts:v.contacts.iter().map(|c|(c.id,c.detection)).collect(),
             ships:v.bodies.iter().filter(|b|b.controllable).map(|b|(b.id,b.damage.damage.systems,match b.jump {None=>0,Some(JumpState::Spooling {..})=>1,Some(JumpState::Transit {..})=>2})).collect(),
             combat_at:v.combat.iter().map(|e|e.received_at).max_by(f64::total_cmp).unwrap_or(f64::NEG_INFINITY),
@@ -43,7 +45,7 @@ impl LocalSession {
         let v=self.view(wait.role);
         let reason=if v.outcome.is_some() {Some("Mission resolved")}
             else if alert {Some("Tactical alert received")}
-            else if Picture::from(&v)!=wait.picture {Some("Tactical event received: contact, weapon, repair or jump status changed")}
+            else if Picture::from(&v)!=wait.picture {Some("Tactical or rescue status changed")}
             else if self.world.time()>=wait.until {Some("No tactical event within 24 hours")}
             else {None};
         if let Some(reason)=reason {

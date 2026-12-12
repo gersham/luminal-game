@@ -60,15 +60,20 @@ fn a_boost_acquisition_survives_dark_cruise() {
 }
 
 #[test]
-fn nominal_lrm_is_75_percent_and_active_support_improves_both_payloads() {
-    use weapon_probability::{hit_chance,ping_supported_chance};
-    assert!((hit_chance(Payload::Nuclear,1.4*AU,1.0,0.0,0.0,1.0)-0.75).abs()<1e-12);
+fn outer_range_cost_survives_ping_support_without_a_hard_cutoff() {
+    use weapon_probability::{hit_chance,supported_hit_chance};
     for p in Payload::ALL {
-        let passive=hit_chance(p,p.engagement_range(),1.0,0.0,0.0,1.0);
-        assert!(ping_supported_chance(passive,1.0)>passive);
-        assert_eq!(ping_supported_chance(passive,0.0),passive);
+        let chance=|fraction:f64,bonus|supported_hit_chance(p,p.engagement_range()*fraction,1.,0.,0.,1.,bonus);
+        let outer=chance(1.,0.);
+        assert_eq!(hit_chance(p,p.engagement_range(),1.,0.,0.,1.),outer);
+        assert!(outer > 0.35 && outer < 0.43);
+        assert!(chance(1.,1.) > outer && chance(1.,1.) < 0.5);
+        assert!(chance(0.5,0.) > 0.85);
+        for bonus in [0.,0.5,1.] {
+            assert!([0.5,0.75,1.,1.05].windows(2).all(|r|chance(r[0],bonus)>chance(r[1],bonus)));
+            assert!(chance(1.05,bonus)>0.);
+        }
     }
-    assert!((ping_supported_chance(0.75,1.0)-0.975).abs()<1e-12);
 }
 
 #[test]

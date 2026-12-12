@@ -39,9 +39,9 @@ pub const INTERCEPTOR_KILL_RADIUS_KM:Param=Param {key:"interceptor.kill_radius",
 pub const INTERCEPTOR_HALF_SPEED_C:Param=Param {key:"interceptor.half_speed",value:0.25,unit:"c",commitment:Proposal,note:"Half the base 60% kill probability at this encounter speed; tuned for long-range missile defence."};
 pub const INTERCEPTOR_MAX_SPEED_C:Param=Param {key:"interceptor.max_speed",value:0.5,unit:"c",commitment:Proposal,note:"No engagement or kill probability at or above this encounter speed."};
 
-pub const PD_RATE_HZ: Param=Param {key:"point_defence.rate",value:1.0,unit:"shots/s",commitment:Established,note:"Default firing rate per fitted emplacement."};
+pub const PD_RATE_HZ: Param=Param {key:"point_defence.rate",value:0.5,unit:"shots/s",commitment:Established,note:"Station rate. Transports cycle at half this rate and warships at one fifth."};
 pub const PD_PASS_KILL_CHANCE:Param=Param {key:"point_defence.pass_kill_chance",value:0.5,unit:"probability",commitment:Proposal,note:"Nominal cumulative laser kill chance across a complete unsaturated approach, before thermal and subsystem limits."};
-pub const PD_LASER_MAX_RANGE_LS: Param=Param {key:"point_defence.laser_last_ditch_range",value:3.0,unit:"ls",commitment:Proposal,note:"Repeated laser fire across a 3 LS envelope; per-pulse odds use observed closure and fitted battery cadence."};
+pub const PD_LASER_MAX_RANGE_LS: Param=Param {key:"point_defence.laser_last_ditch_range",value:6.0,unit:"ls",commitment:Proposal,note:"The 6 LS game range and slower recharge keep the nominal full-pass stop chance at 50%."};
 pub const PD_MAX_RANGE_LS: Param=Param {key:"point_defence.max_range",value:INTERCEPTOR_RANGE_LS.value,unit:"ls",commitment:Proposal,note:"Interceptor fire-control acquisition reaches 0.27 AU; laser firing retains its separate close-in cutoff."};
 pub const PD_SENSOR_NOISE_FLOOR: Param=Param {key:"point_defence.sensor_noise_floor",value:1e-22,unit:"W/m²",commitment:Proposal,note:"Dedicated missile fire control supports the extended envelope; local passive channel and light-time still required."};
 pub const PD_FLASH_W: Param=Param {key:"point_defence.flash",value:1e9,unit:"W",commitment:Placeholder,note:"Detectable signature of a point-defence discharge; dedicated emplacement power is not yet in the offensive beam capacitor model."};
@@ -310,14 +310,14 @@ pub const MAGAZINE_FRIGATE: Param = Param {
     value: 20.0,
     unit: "missiles/type",
     commitment: Established,
-    note: "Legacy constructor magazine; class fits provide twelve frigate SRMs and ten LRMs. Transport carries none.",
+    note: "Legacy constructor magazine. A fitted frigate carries 14 SRMs and 12 LRMs. Transports carry none.",
 };
 
 pub const MISSILE_LAUNCH_INTERVAL_S: Param = Param {
-    key: "missile.launch_interval", value: 10.0, unit: "s", commitment: Established,
-    note: "LRM launcher fires every ten seconds; SRMs cycle twice as fast.",
+    key: "missile.launch_interval", value: 60.0, unit: "s", commitment: Established,
+    note: "One LRM volley per game minute.",
 };
-pub const SRM_LAUNCH_INTERVAL_S:Param=Param {key:"missile.srm_launch_interval",value:5.0,unit:"s",commitment:Established,note:"Independent SRM launcher fires once per five simulation seconds."};
+pub const SRM_LAUNCH_INTERVAL_S:Param=Param {key:"missile.srm_launch_interval",value:30.0,unit:"s",commitment:Established,note:"One SRM volley per half game minute."};
 
 pub const SHIP_RADIUS_KM: Param = Param {
     key: "ship.radius",

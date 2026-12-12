@@ -440,12 +440,15 @@ impl Doctrine {
                     && !close;
                 let reserve=if close {0} else {LONG_RANGE_RESERVE};
                 for payload in [Payload::Nuclear, Payload::Kinetic] {
-                    if range>payload.engagement_range() {continue;}
+                    let bank=payload.index();
+                    // Reconsider the target and range at each reload. Do not
+                    // commit a whole magazine on the first favourable frame.
+                    if range>payload.engagement_range() || b.missile_queued[bank]>0 || view.time<b.missile_ready_at[bank] {continue;}
                     let eta=crate::world::weapon_probability::flight_seconds(payload,range,0.0);
                     let sigma=(tr.cov[0][0]+tr.cov[1][1]+(tr.velocity_sigma*eta).powi(2)).max(0.0).sqrt();
-                    let confidence=crate::world::weapon_probability::hit_chance(payload,range,
+                    let confidence=crate::world::weapon_probability::supported_hit_chance(payload,range,
                         crate::world::weapon_probability::quality(c.detection),sigma,
-                        crate::world::weapon_probability::evasion_score(tr.accel,tr.vel-b.vel,tr.pos-b.pos),1.0);
+                        crate::world::weapon_probability::evasion_score(tr.accel,tr.vel-b.vel,tr.pos-b.pos),1.0,c.active_fire_control);
                     if confidence<0.5 || c.detection<crate::sensors::DetectionLevel::Resolved {
                         if !running && range<crate::units::AU && view.time>=*self.ping_at.get(&b.id).unwrap_or(&0.0) {
                             out.push(Command::Ping {body:b.id});
@@ -453,11 +456,9 @@ impl Doctrine {
                         }
                         continue;
                     }
-                    let available=b.magazine[payload.index()].saturating_sub(b.missile_queued[payload.index()]);
-                    if available > reserve {
-                        for _ in 0..if close && confidence>=0.8 {available} else {1} {
-                            out.push(Command::Launch { body: b.id, target: c.id, payload });
-                        }
+                    let volley=b.ship_class.unwrap_or(ShipClass::Frigate).launchers(payload);
+                    if b.magazine[bank]>0 && volley>0 && (close || b.magazine[bank]>=reserve+volley) {
+                        out.push(Command::Launch { body: b.id, target: c.id, payload });
                         if !close {break;}
                     }
                 }
@@ -655,7 +656,11 @@ mod tests {
         assert_eq!(launches(ai.orders(&view)),0,"four rounds of each type held back");
         view.time=6.0*BOT_SALVO_S.value;
         for c in &mut view.contacts {c.track.as_mut().unwrap().pos=ship.pos+Vec2::new(4.0*LIGHT_SECOND,0.0);}
-        assert_eq!(launches(ai.orders(&view)),8,"reserve committed for close combat");
+        assert_eq!(launches(ai.orders(&view)),2,"at most one order per ready bank");
+        view.time+=10.0;
+        view.bodies.iter_mut().find(|b|b.id==ship.id).unwrap().missile_ready_at=[view.time+20.,view.time+50.];
+        assert_eq!(launches(ai.orders(&view)),0,"wait for the next decision at reload");
+        view.bodies.iter_mut().find(|b|b.id==ship.id).unwrap().missile_ready_at=[0.;2];
         view.time+=10.0;
         view.bodies.iter_mut().find(|b|b.id==ship.id).unwrap().missile_queued=[4; 2];
         assert_eq!(launches(ai.orders(&view)),0,"already queued rounds are not queued twice");

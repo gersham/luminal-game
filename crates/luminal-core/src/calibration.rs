@@ -147,7 +147,6 @@ fn run_frigate_duel(depth:u32,seed:u64,range_au:f64,battle:Option<f64>,salvo:Opt
         w.set_screen(id,true).unwrap();
         w.bodies[i as usize].thermal.field=1.0;
         w.fit_point_defence(id);
-        w.bodies[i as usize].point_defence.as_mut().unwrap().rate_hz=0.2;
         w.bodies[i as usize].interceptor_battery=Some(interceptor::Battery {rounds:depth,launched:0,ready_at:0.0,status:"Ready"});
         let origin=w.state(id,0.0).unwrap().pos;
         let rel=w.state(other,0.0).unwrap().pos-origin;

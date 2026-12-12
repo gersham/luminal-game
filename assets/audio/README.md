@@ -1,5 +1,36 @@
 # Luminal audio
 
+## Adaptive music and mission cues
+
+Each fleet has a stereo, 24 kHz score. Three synchronized parts share one
+playback position per fleet. The music responds to movement and pressure
+from the player's received picture. Changing tabs crossfades the current
+mix into the selected fleet over 1.25 seconds. A fully faded piece holds its
+place until selected again. Deploying or retrying keeps that clock running.
+
+| Fleet and piece | Foundation | Movement | Pressure | Bar length |
+| --- | --- | --- | --- | --- |
+| Luminal — Drift | ambient | drift | undertow | 3.5 s |
+| Grim Dark — Iron Litany | vesper-nave | vesper-chant | vesper-march | 4 s |
+| Imperium — The Meridian Run | kestrel-watch | kestrel-rigging | kestrel-drums | 3 s |
+| Culture — The Long Afternoon | reach-sky | reach-harp | reach-tide | 3 s |
+
+The game embeds all music. To regenerate audio from the repository root,
+use the following commands.
+
+- `python3 scripts/generate-score.py` uses the Python standard library to
+  generate Luminal's two companion WAV parts and the four fixed-pitch cues
+  for departure, crew transfer, victory and defeat. The original ambient
+  recording is preserved.
+- `uv run scripts/generate-fleet-music.py` renders the other nine parts as
+  lossless FLAC. Add `vesper`, `kestrel` or `reach` to render one fleet.
+  The script pins NumPy and SciPy and requires FFmpeg on PATH. It synthesizes
+  the instruments and choir, wraps the stereo room tails through the loop
+  and balances the parts by integrated loudness. No samples or API keys
+  are needed for these three scores.
+
+## Original bed and effects
+
 Generated on 2026-09-27 with Curds 0.6.0 (upstream `bbdffe7`). No credentials
 are needed to play these embedded assets; the private Curds configuration is
 outside the repository.
@@ -26,9 +57,9 @@ the middle section. Music is normalized to -28 LUFS / -9 dBTP, attenuated by
 
 Playback defaults: effects 35%, music 25%, with quieter UI/beam/ping gains.
 The UI offers separate sliders and a global mute. Effect playback is capped
-at four voices, with wall-clock cooldowns and no backlog at high game speeds.
+at six voices, with wall-clock cooldowns and no backlog at high game speeds.
 Combat cues come only from the received player view, preserving light delays.
-Music has a three-second initial fade-in. Audio device failure is nonfatal.
+Music has a two-second initial fade-in. Audio device failure is nonfatal.
 
 The contact cue was replaced on 2026-09-29 by the original synthesized warning
 in `scripts/generate-contact-audio.py`: two low, descending bell strikes,

@@ -179,12 +179,36 @@ pub fn keep_range(ship:State,target:State,ff:Vec2,range:f64,max_accel:f64)->Appr
 /// Least fraction of the drive a range order plans its stop with, however hard the target brakes.
 const KEEP_RANGE_MIN_BRAKE: f64 = 0.25;
 
-/// Full burn toward the target's current estimated position, without approach braking.
+/// A fly-through has no braking leg. Account for the other ship drifting
+/// across our course. An initially stationary or opening pair can still meet.
+/// Re-evaluate each update using the received velocity, never a future path.
 pub fn flyby(ship: State, target: State, _target_accel: Vec2, max_accel: f64) -> Approach {
     let delta = target.pos - ship.pos;
-    let closing=(ship.vel-target.vel).dot(delta.normalized());
-    let eta=if closing>0.0 {delta.length()/closing} else {f64::INFINITY};
-    Approach { thrust: delta.normalized() * max_accel, eta, gap: delta.length(), rel_speed: (target.vel - ship.vel).length() }
+    let drift = target.vel - ship.vel;
+    let gap = delta.length();
+    let closing = -drift.dot(delta.normalized());
+    let horizon = crate::params::FLYBY_HORIZON_S.value;
+    let mut eta = if max_accel > 0.0 {
+        let speed = (closing * closing + 2.0 * max_accel * gap).sqrt();
+        2.0 * gap / (speed + closing).max(1e-9)
+    } else if closing > 0.0 { gap / closing } else { f64::INFINITY };
+    // Refine the radial estimate for sideways drift. Bound both the work
+    // per frame and the time we extrapolate an old course.
+    if max_accel > 0.0 {
+        for _ in 0..5 {
+            let offset = delta + drift * eta;
+            let error = offset.length() - 0.5 * max_accel * eta * eta;
+            let rate = max_accel * eta - offset.normalized().dot(drift);
+            if error.abs() < 0.1 || eta >= horizon { break; }
+            if rate <= 0.0 {
+                eta *= 2.0;
+            } else {
+                eta += (error / rate).clamp(-eta * 0.5, eta);
+            }
+        }
+    }
+    let direction = (delta + drift * eta.min(horizon)).normalized();
+    Approach { thrust: direction * max_accel, eta, gap, rel_speed: drift.length() }
 }
 
 /// A held escape heading, in the Sol frame. Reevaluate periodically, but do not

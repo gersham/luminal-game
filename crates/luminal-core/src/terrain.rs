@@ -13,7 +13,45 @@ use crate::sensors::DetectionLevel;
 pub struct DebrisField {
     /// Fixed in the system frame, km. A belt's drift over a battle is not worth modelling.
     pub center: Vec2,
+    /// Bounding radius. The fragments occupy a curved part of this disc.
     pub radius: f64,
+}
+
+impl DebrisField {
+    fn axes(self) -> (Vec2, Vec2) {
+        let outward = if self.center == Vec2::ZERO { Vec2::new(1., 0.) } else { self.center.normalized() };
+        (Vec2::new(-outward.y, outward.x), outward)
+    }
+
+    /// Midline and half-width at a given distance along the orbit, in radii.
+    /// Shear spreads the ends around the star. Each field has its own knots
+    /// and narrow stretches. The whole stream stays in its original orbit gap.
+    fn section(self, along: f64) -> (f64, f64) {
+        let phase = self.center.y.atan2(self.center.x) * 3.;
+        let taper = (1. - along * along).max(0.).sqrt();
+        let bend = -0.215 * along * along + 0.064 * (4. * along + phase).sin() * taper;
+        let width = 0.385 + 0.095 * (5. * along + phase).sin()
+            + 0.037 * (10. * along - phase).cos();
+        let bound = (1. - (0.96 * along).powi(2)).max(0.).sqrt() - bend.abs();
+        (bend, (taper * width).min(bound.max(0.)))
+    }
+
+    /// Map stream coordinates to the system frame. Both axes run from -1 to 1.
+    pub fn point(self, along: f64, across: f64) -> Vec2 {
+        let (tangent, outward) = self.axes();
+        let (mid, half) = self.section(along);
+        self.center + (tangent * (0.96 * along) + outward * (mid + across * half)) * self.radius
+    }
+
+    pub fn contains(self, pos: Vec2) -> bool {
+        let delta = pos - self.center;
+        if delta.dot(delta) >= self.radius * self.radius { return false; }
+        let (tangent, outward) = self.axes();
+        let along = delta.dot(tangent) / (0.96 * self.radius);
+        if along.abs() >= 1. { return false; }
+        let (mid, half) = self.section(along);
+        (delta.dot(outward) / self.radius - mid).abs() < half
+    }
 }
 
 /// One stellar flare: a front leaving the star at `t_emit` that dazzles passive arrays for `duration`.
@@ -61,7 +99,7 @@ impl Terrain {
     }
 
     pub fn in_debris(&self, pos: Vec2) -> bool {
-        self.fields.iter().any(|field| (pos - field.center).length() < field.radius)
+        self.fields.iter().any(|field| field.contains(pos))
     }
 }
 
@@ -196,6 +234,23 @@ mod tests {
             assert!(terrain.in_debris(field.center) && !terrain.in_debris(field.center + Vec2::new(field.radius * 1.01, 0.0)));
         }
         assert!(Terrain::generate(&System::default(), 7).fields.is_empty(), "an empty system has no gaps to fill");
+    }
+
+    #[test]
+    fn debris_follows_the_visible_stream_including_its_narrow_ends() {
+        for seed in 0..32 {
+            for field in Terrain::generate(&home_system(), seed).fields {
+                assert!(field.contains(field.center));
+                for i in -99..=99 {
+                    let s = i as f64 / 100.;
+                    for side in [-1., 1.] {
+                        assert!(field.contains(field.point(s, 0.99 * side)));
+                        assert!(!field.contains(field.point(s, 1.01 * side)));
+                        assert!((field.point(s, side) - field.center).length() <= field.radius * 1.000001);
+                    }
+                }
+            }
+        }
     }
 
     fn giant_world() -> (World, usize, Vec2) {

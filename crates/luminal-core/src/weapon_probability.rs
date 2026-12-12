@@ -5,7 +5,7 @@ use super::*;
 use crate::units::{C,G0,LIGHT_SECOND};
 
 /// Direct shotgun strike: enough penetrating energy to punish exhausted defences.
-pub const SRM_HIT_ENERGY_J:f64=2.5e14;
+pub const SRM_HIT_ENERGY_J:f64=1.75e14;
 
 #[derive(Clone,Copy,Debug)]
 pub(super) struct Flight {
@@ -34,6 +34,12 @@ pub fn evasion_score(thrust:Vec2,relative_velocity:Vec2,approach:Vec2)->f64 {
 
 /// Before point defence; acquisition can improve this after launch.
 pub fn hit_chance(payload:Payload,range:f64,quality:f64,sigma:f64,evasion:f64,ecm_factor:f64)->f64 {
+    supported_hit_chance(payload,range,quality,sigma,evasion,ecm_factor,0.)
+}
+
+/// The same distance curve applies to the card, opponent and final roll.
+/// A fresh ping can recover uncertainty, but cannot erase the outer range cost.
+pub fn supported_hit_chance(payload:Payload,range:f64,quality:f64,sigma:f64,evasion:f64,ecm_factor:f64,support:f64)->f64 {
     let nominal=payload.engagement_range();
     let range_factor=1.0/(1.0+(range/nominal).powi(2)/3.0);
     let footprint=if quality<0.9 {payload.kill_radius()+missile::lateral_reach(payload.lateral_accel(),
@@ -41,15 +47,10 @@ pub fn hit_chance(payload:Payload,range:f64,quality:f64,sigma:f64,evasion:f64,ec
     let uncertainty=1.0/(1.0+(sigma/footprint).powi(2));
     // The SRM shotgun gets a modest accuracy edge, not extra damage or range.
     let (accuracy,ceiling)=if payload==Payload::Kinetic {(1.1,0.97)} else {(1.0,0.95)};
-    (accuracy*range_factor*quality.clamp(0.0,1.0)*uncertainty
-        *(1.0-0.65*evasion.clamp(0.0,1.0)*(range/nominal).powi(2).min(1.0))*ecm_factor.clamp(0.5,1.0)).clamp(0.0,ceiling)
-}
-
-/// A fresh ship echo closes 90% of the residual fire-control miss. A 75% shot
-/// becomes 97.5% for the minute `active_fire_control` stays up.
-/// Physical interception is checked separately before this is allowed to apply.
-pub fn ping_supported_chance(base:f64,support:f64)->f64 {
-    (base+(1.0-base)*0.9*support.clamp(0.0,1.0)).min(0.995)
+    let base=(accuracy*range_factor*quality.clamp(0.0,1.0)*uncertainty
+        *(1.0-0.65*evasion.clamp(0.0,1.0)*(range/nominal).powi(2).min(1.0))*ecm_factor.clamp(0.5,1.0)).clamp(0.0,ceiling);
+    let assisted=(base+(1.0-base)*0.9*support.clamp(0.0,1.0)).min(0.995);
+    assisted/(1.0+(range/nominal).powi(4))
 }
 
 impl World {
@@ -299,7 +300,7 @@ impl World {
             let epoch=self.received_picture_epoch(id).unwrap_or(t);
             let active=self.received_picture(id).and_then(|p|p.contacts.get(&m.target)).map_or(0.0,|c|c.active_fire_control(epoch,|sensor|self.body(sensor).is_some_and(|b|matches!(b.kind,BodyKind::Ship|BodyKind::Station))));
             let chance=if blocked || !armed || missed_center_pass {0.0} else {
-                ping_supported_chance(hit_chance(m.payload,flight.range,1.0,0.0,0.0,0.6+0.4*ecm),active)
+                supported_hit_chance(m.payload,flight.range,1.0,0.0,0.0,0.6+0.4*ecm,active)
             };
             let hit=self.rng.uniform()<chance;
             self.debug_note("MISSILE_RESULT",format!("missile={id:?} target={:?} payload={:?} model=probability chance={chance} evasion={evasion} hit={hit} quality={} range_km={} closest_km={} correction_left={}",flight.target,m.payload,flight.quality,flight.range,flight.closest,flight.correction_left));
@@ -616,7 +617,7 @@ impl World {
     }
     #[test] fn srm_accuracy_has_nominal_envelope_without_an_arbitrary_distance_wall() {
         let p=Payload::Kinetic;let r=p.engagement_range();
-        assert!((hit_chance(p,r,1.0,0.0,0.0,1.0)-0.75*1.1).abs()<1e-10);
+        assert!((hit_chance(p,r,1.0,0.0,0.0,1.0)-0.375*1.1).abs()<1e-10);
         assert_eq!(hit_chance(p,0.0,1.0,0.0,0.0,1.0),0.97);
         assert!(hit_chance(p,p.engagement_range()*1.01,1.0,0.0,0.0,1.0)>0.0);
         assert_eq!(hit_chance(Payload::Nuclear,0.0,1.0,0.0,0.0,1.0),0.95);
@@ -624,7 +625,7 @@ impl World {
     #[test] fn chances_degrade_with_range_uncertainty_evasion_and_ecm() {
         let p=Payload::Nuclear;let r=p.engagement_range();
         let good=hit_chance(p,r,1.0,0.0,0.0,1.0);
-        assert!(good>0.6 && good<0.8);
+        assert!((good-0.375).abs()<1e-10);
         for bad in [hit_chance(p,r*1.5,1.0,0.0,0.0,1.0),hit_chance(p,r,0.2,0.0,0.0,1.0),
             hit_chance(p,r,1.0,5.0*LIGHT_SECOND,0.0,1.0),hit_chance(p,r,1.0,0.0,1.0,1.0),hit_chance(p,r,1.0,0.0,0.0,0.5)] {assert!(bad<good && bad>=0.0);}
         assert!(hit_chance(p,p.engagement_range()*1.01,1.0,0.0,0.0,1.0)>0.0);
@@ -655,7 +656,6 @@ impl World {
             let mut w=World::new(crate::celestial::System {bodies:vec![]},specs,100.0,seed);
             for b in &mut w.bodies {b.controls.evade=controls::Mode::Off;b.controls.ecm=controls::Mode::Off;b.controls.screens=controls::Mode::Off;}
             w.bodies[1].ship_class=Some(ShipClass::Frigate);w.fit_point_defence(BodyId(1));
-            w.bodies[1].point_defence.as_mut().unwrap().rate_hz=0.2;
             let c=w.contact_id(FactionId(0),BodyId(1));
             w.perceptions.get_mut(&FactionId(0)).unwrap().ingest(Observation {detection:sensors::DetectionLevel::Resolved,
                 contact:c,sensor:BodyId(0),origin:Vec2::ZERO,emitted_at:0.0,sensor_received_at:0.0,decider_received_at:0.0,
@@ -685,7 +685,6 @@ impl World {
             let mut w=World::new(crate::celestial::System {bodies:vec![]},specs,100.0,seed as u64);
             for b in &mut w.bodies {b.controls.evade=controls::Mode::Off;b.controls.ecm=controls::Mode::Off;b.controls.screens=controls::Mode::Off;}
             w.bodies[1].ship_class=Some(ShipClass::Frigate);w.fit_point_defence(BodyId(1));
-            w.bodies[1].point_defence.as_mut().unwrap().rate_hz=0.2;
             w.bodies[1].interceptor_battery=Some(interceptor::Battery {rounds:depth,launched:0,ready_at:0.0,status:"Ready"});
             let c=w.contact_id(FactionId(0),BodyId(1));
             w.perceptions.get_mut(&FactionId(0)).unwrap().ingest(Observation {detection:sensors::DetectionLevel::Resolved,

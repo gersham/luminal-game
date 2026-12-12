@@ -6,10 +6,40 @@ use std::io::Write as _;
 
 /// One commendation: a name, and what it was given for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Honour { FirstSight, Ghost, Untouched, CleanSweep, Marksman, Wall }
+pub(crate) enum Honour {
+    FirstSight, Ghost, Untouched, CleanSweep, Marksman, Wall,
+    LightTouch, InAndOut, EarlyBird, HoldTheLine, FullManifest, JustInTime, LastStand, AllHands,
+}
 
 impl Honour {
-    pub(crate) const ALL: [Honour; 6] = [Honour::FirstSight, Honour::Ghost, Honour::Untouched, Honour::CleanSweep, Honour::Marksman, Honour::Wall];
+    pub(crate) const GENERAL: [Honour; 6] = [Honour::FirstSight, Honour::Ghost, Honour::Untouched, Honour::CleanSweep, Honour::Marksman, Honour::Wall];
+    pub(crate) fn challenge(mission: Scenario) -> Option<Self> {
+        Some(match mission.token() {
+            "escort" => Self::LightTouch, "raid" => Self::InAndOut, "hide" => Self::EarlyBird,
+            "armada" => Self::HoldTheLine, "convoy" => Self::FullManifest, "relief" => Self::JustInTime,
+            "last" => Self::LastStand, "lifeline" => Self::AllHands, _ => return None,
+        })
+    }
+
+    /// Evaluate only after the verdict. The plot must never reveal the true state of a remote ally.
+    pub(crate) fn achieved(self, data: &Debrief, view: &View) -> bool {
+        if view.role != Role::Faction(ESCORT) || !view.outcome.as_ref().is_some_and(|o| o.winner == ESCORT) { return false; }
+        let Some(us) = data.sides.iter().find(|s| s.faction == ESCORT) else { return false };
+        let time = view.outcome.as_ref().unwrap().t;
+        let survivors = |class| data.paths.iter().filter(|p| p.faction == ESCORT && !p.decoy
+            && p.ship_class == Some(class) && p.end.is_none_or(|(t, _)| t > time)).count();
+        match self {
+            Self::LightTouch => us.missiles_launched == 0,
+            Self::InAndOut => time <= 16.0 * 3600.0,
+            Self::EarlyBird => time <= 12.0 * 3600.0,
+            Self::HoldTheLine => us.ships.saturating_sub(us.ships_lost) >= 7,
+            Self::FullManifest => survivors(ShipClass::Transport) >= 2,
+            Self::JustInTime => survivors(ShipClass::Destroyer) >= 1,
+            Self::LastStand => survivors(ShipClass::Cruiser) >= 1 && us.kills > 0,
+            Self::AllHands => view.rescue.is_some_and(|r| r.aboard() == r.boats.len()),
+            _ => false,
+        }
+    }
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::FirstSight => "First Sight",
@@ -18,6 +48,10 @@ impl Honour {
             Self::CleanSweep => "Clean Sweep",
             Self::Marksman => "Marksman",
             Self::Wall => "The Wall",
+            Self::LightTouch => "Light Touch", Self::InAndOut => "In and Out",
+            Self::EarlyBird => "Early Bird", Self::HoldTheLine => "Hold the Line",
+            Self::FullManifest => "Full Manifest", Self::JustInTime => "Just in Time",
+            Self::LastStand => "Last Stand", Self::AllHands => "All Hands",
         }
     }
     pub(crate) fn citation(self) -> &'static str {
@@ -28,15 +62,28 @@ impl Honour {
             Self::CleanSweep => "Destroyed every enemy ship",
             Self::Marksman => "Half or more of at least six missiles found their mark",
             Self::Wall => "Stopped a dozen or more incoming rounds",
+            Self::LightTouch => "Win without launching offensive missiles",
+            Self::InAndOut => "Complete the raid within 16 hours",
+            Self::EarlyBird => "Win the hunt within 12 hours",
+            Self::HoldTheLine => "Win with at least seven ships surviving",
+            Self::FullManifest => "Keep both transports alive",
+            Self::JustInTime => "Win with the allied destroyer still in action",
+            Self::LastStand => "Win with a kill and stay in the system",
+            Self::AllHands => "Bring all three crews through the gate",
         }
     }
     fn token(self) -> &'static str {
         match self {
             Self::FirstSight => "first-sight", Self::Ghost => "ghost", Self::Untouched => "untouched",
             Self::CleanSweep => "clean-sweep", Self::Marksman => "marksman", Self::Wall => "wall",
+            Self::LightTouch => "light-touch", Self::InAndOut => "in-and-out", Self::EarlyBird => "early-bird",
+            Self::HoldTheLine => "hold-the-line", Self::FullManifest => "full-manifest", Self::JustInTime => "just-in-time",
+            Self::LastStand => "last-stand", Self::AllHands => "all-hands",
         }
     }
-    fn parse(token: &str) -> Option<Self> { Self::ALL.into_iter().find(|h| h.token() == token) }
+    fn parse(token: &str) -> Option<Self> {
+        Self::GENERAL.into_iter().chain(Scenario::ALL.into_iter().filter_map(Self::challenge)).find(|h| h.token() == token)
+    }
 }
 
 /// What a finished game earned, from the true record. Victory is required for the honours
@@ -44,6 +91,7 @@ impl Honour {
 pub(crate) fn honours(debrief: &Debrief, own: FactionId, won: bool) -> Vec<Honour> {
     let Some(us) = debrief.sides.iter().find(|s| s.faction == own) else { return vec![] };
     let them: Vec<_> = debrief.sides.iter().filter(|s| s.faction != own).collect();
+    if them.is_empty() { return vec![]; }
     let mut out = vec![];
     let their_first = them.iter().filter_map(|s| s.first_sighting).reduce(f64::min);
     if let Some(ours) = us.first_sighting && their_first.is_none_or(|t| ours + 60.0 < t) { out.push(Honour::FirstSight); }
