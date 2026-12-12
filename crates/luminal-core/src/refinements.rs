@@ -93,8 +93,10 @@ pub(super) struct Refinements {
     emission: BTreeMap<BodyId, VecDeque<(f64, f64)>>,
     pub command_log: Vec<(f64, String)>,
     last_t: f64,
-    lost_tracks: std::collections::BTreeSet<(FactionId,ContactId)>,
+    pub(super) lost_tracks: std::collections::BTreeSet<(FactionId,ContactId)>,
     pub(super) hostile_pings: BTreeMap<(FactionId,ContactId), crate::session::PingSighting>,
+    /// Latest volley observed for each contact, with its first receipt time.
+    launch_flares: BTreeMap<(FactionId, ContactId), (f64, f64)>,
     /// When each flagship wingman last walked its station toward a new bearing.
     pub(super) screen_slew: BTreeMap<BodyId, f64>,
     biases: BTreeMap<(BodyId,ContactId,u8), (f64,f64)>,
@@ -166,18 +168,40 @@ impl World {
     pub(super) fn report_launch(&mut self, id: BodyId) {
         self.refinement.telemetry.entry(id).or_default().push_back((self.time,self.bodies[id.0 as usize].clone()));
         let b=&self.bodies[id.0 as usize];
+        let launcher=b.missile.map(|m|m.launcher).or_else(||b.interceptor.map(|i|i.launcher));
+        let offensive=b.missile.is_some();
         self.debug_note("LAUNCH",format!("id={id:?} name={:?} faction={:?} missile={:?} interceptor={:?}",b.name,b.faction,b.missile,b.interceptor));
-        // Gameplay exception: watching a resolved launcher reveals its launch now.
-        let round=&self.bodies[id.0 as usize];
-        if let Some(launcher)=round.missile.map(|m|m.launcher).or_else(||round.interceptor.map(|i|i.launcher)) {
-            let viewers:Vec<_>=self.perceptions.keys().copied().filter(|f| {
-                *f!=self.bodies[id.0 as usize].faction && (round.missile.is_some_and(|m|m.payload==Payload::Kinetic)
-                    || self.association.get(&(*f,launcher))
-                    .and_then(|c|self.perceptions.get(f)?.contacts.get(c))
-                    .is_some_and(|c|c.detection(self.time)>=sensors::DetectionLevel::Resolved))
-            }).collect();
-            for f in viewers {self.refresh_missile_contact(f,id);}
+        // The launch lights up the ship. Enemy markers require a separate sighting.
+        if let Some(launcher)=launcher {
+            let activity=&mut self.bodies[launcher.0 as usize].activity;
+            activity.launch(self.time);
+            if offensive {activity.volley_at=Some(self.time);}
+            self.snapshot_platform(launcher, self.time);
         }
+    }
+
+    /// Annotate a positive report of the firing ship. A flare creates no new
+    /// contact and discloses neither the target nor the number of rounds.
+    pub(super) fn observe_launch_flare(&mut self, faction: FactionId, obs: &Observation) {
+        if obs.source != Source::Emission || obs.detection == sensors::DetectionLevel::None {return;}
+        let Some(id) = self.body_for_contact(faction, obs.contact) else {return};
+        if self.bodies[id.0 as usize].kind != BodyKind::Ship {return;}
+        let Some(history) = self.refinement.telemetry.get(&id) else {return};
+        let key = (faction, obs.contact);
+        let previous = self.refinement.launch_flares.get(&key).map_or(f64::NEG_INFINITY, |e| e.0);
+        if history.back().and_then(|(_,b)| b.activity.volley_at).is_none_or(|at| at <= previous) {return;}
+        // Several volleys can be in flight before the first report arrives.
+        let index = history.partition_point(|(t, _)| *t <= obs.emitted_at);
+        let Some(at) = index.checked_sub(1).and_then(|i| history[i].1.activity.volley_at) else {return};
+        if at > previous && (0.0..=2.0 * SENSOR_FRAME_S.value).contains(&(obs.emitted_at - at)) {
+            self.refinement.launch_flares.insert(key, (at, obs.decider_received_at));
+        }
+    }
+
+    pub(crate) fn launch_flares(&self, faction: FactionId) -> BTreeMap<ContactId, f64> {
+        self.refinement.launch_flares.iter()
+            .filter_map(|(&(side, id), &(_, received))| (side == faction).then_some((id, received)))
+            .collect()
     }
 
     /// Once acquired, a missile stays tracked throughout its live flight.
@@ -187,11 +211,10 @@ impl World {
         for (i,body) in self.bodies.iter().enumerate() {
             if body.kind!=BodyKind::Missile || !body.alive_at(self.time) {continue;}
             let id=BodyId(i as u32);
-            let mandatory=body.missile.is_some_and(|m|m.payload==Payload::Kinetic || m.phase==Phase::Terminal);
             for (&f,picture) in &self.perceptions {
                 if f==body.faction {continue;}
                 let acquired=self.association.get(&(f,id)).and_then(|c|picture.contacts.get(c)).is_some_and(|c|c.resolved);
-                if mandatory || acquired {known.push((f,id));}
+                if acquired {known.push((f,id));}
             }
         }
         for (f,id) in known {self.refresh_missile_contact(f,id);}
@@ -370,24 +393,34 @@ impl World {
         if beam {self.engage_beam(id,None)?;}
         self.cancel_launches(id)
     }
-    /// Emission silence, or its release. Silence coasts, turns active sensors and screens off and
-    /// holds weapons. Release puts back the two modes silence replaced and nothing else.
+    /// Enter on a coast. Subsequent helm orders use the silent drive limit.
+    /// Release restores the saved modes without issuing a second automatic ping.
     pub fn set_emcon(&mut self, id: BodyId, silent: bool) -> Result<(), OrderError> {
         use controls::{ControlledSystem,Mode};
+        if silent { self.ensure_not_jumping(id)?; }
+        let t = self.time;
         let b=self.live_body_mut(id)?;
         if b.kind!=BodyKind::Ship {return Err(OrderError::Unarmed);}
+        if silent == b.controls.emcon.is_some() { return Ok(()); }
+        b.advance_thermal(t);
         let screened=b.has_screen;
         if silent {
-            if b.controls.emcon.is_none() {b.controls.emcon=Some((b.controls.active,b.controls.screens));}
+            if b.thermal.dumping || b.thermal.heat_fraction() >= crate::signature::SILENT_HEAT_LIMIT
+                || b.damage.lifeless() { return Err(OrderError::PowerOrHeat); }
+            b.controls.emcon=Some((b.controls.active,b.controls.screens));
             if b.armed {let _=self.hold_fire(id);}
             self.set_system_mode(id,ControlledSystem::Active,Mode::Off)?;
             if screened {self.set_system_mode(id,ControlledSystem::Screens,Mode::Off)?;}
-            self.set_thrust(id,Vec2::ZERO)
+            self.set_thrust(id,Vec2::ZERO)?;
         } else if let Some((active,screens))=b.controls.emcon.take() {
-            self.set_system_mode(id,ControlledSystem::Active,active)?;
-            if screened {self.set_system_mode(id,ControlledSystem::Screens,screens)?;}
-            Ok(())
-        } else {Ok(())}
+            b.controls.active = active;
+            b.controls.next_ping_at = t + 60.;
+            if screened { b.controls.screens = screens; }
+            self.update_system_controls(id);
+            self.guide(id);
+        }
+        self.snapshot_platform(id, t);
+        Ok(())
     }
     /// Carry out a standing engage order from what this ship has been told. Runs once a sensor frame.
     pub(super) fn press_engagement(&mut self, id: BodyId) {
@@ -408,7 +441,12 @@ impl World {
         if t<self.bodies[i].controls.engage_salvo_at {return;}
         // Range from the picture this ship holds, never from where the target is.
         let Some(origin)=self.state(id,t).map(|s|s.pos) else {return};
-        let Some(range)=self.received_picture(id).and_then(|p|p.contacts.get(&target)).and_then(|c|c.estimate(t,&self.system)).map(|track|(track.pos()-origin).length()) else {return};
+        // A wing receives the leader's picture later. Age the report from
+        // delivery, using the same clock as its intercept order.
+        let transit=self.received_picture_epoch(id).map_or(0.0,|epoch|(t-epoch).max(0.0));
+        let Some(range)=self.received_picture(id).and_then(|p|p.contacts.get(&target))
+            .and_then(|c|c.estimate_slack(t,&self.system,transit))
+            .map(|track|(track.pos()-origin).length()) else {return};
         for payload in [Payload::Nuclear,Payload::Kinetic] {
             if range>payload.engagement_range() || magazine[payload.index()]<=queued[payload.index()] {continue;}
             if self.queue_launch(id,target,payload).is_ok() {
@@ -718,7 +756,7 @@ impl World {
     }
     pub fn track_fresh(&self, id: BodyId, target: ContactId) -> bool {
         self.received_picture(id).and_then(|p| p.contacts.get(&target)).is_some_and(|c|
-            c.usable_track(self.time).is_some() && self.time - c.last.decider_received_at <= TRACK_STALE_S.value
+            c.usable_track(self.time).is_some() && self.time - c.last_received_at() < TRACK_STALE_S.value
                 + self.body(id).and_then(|b| self.decider(b.faction, self.time)).and_then(|d| self.state(d, self.time))
                     .zip(self.state(id, self.time)).map_or(0.0, |(a,b)| (a.pos-b.pos).length()/crate::units::C))
     }
@@ -937,7 +975,7 @@ impl World {
             }
             for (&f,p) in &self.perceptions {
                 for (&c,contact) in &p.contacts {
-                    if t-contact.last.decider_received_at > TRACK_LOST_S.value {
+                    if t-contact.last_received_at() >= TRACK_LOST_S.value {
                         if self.refinement.lost_tracks.insert((f,c)) { self.alerts.push(Alert { t, faction: Some(f),kind:AlertKind::ContactLost(c) }); }
                     } else { self.refinement.lost_tracks.remove(&(f,c)); }
                 }

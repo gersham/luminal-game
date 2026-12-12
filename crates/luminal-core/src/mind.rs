@@ -309,6 +309,15 @@ pub struct Contact {
 }
 
 impl Contact {
+    /// A relay may deliver older light after a newer direct observation.
+    /// Fade from receipt of the last usable report, never from a dark sample.
+    pub fn last_received_at(&self) -> f64 {
+        self.evidence.values()
+            .filter(|o| o.detection != crate::sensors::DetectionLevel::None)
+            .map(|o| o.decider_received_at)
+            .fold(self.last.decider_received_at, f64::max)
+    }
+
     pub(crate) fn retain_missile_fix(&mut self,obs:Observation,state:crate::kinematics::State,thrust:Vec2) {
         self.resolved=true;self.last=obs;
         self.evidence.insert((obs.sensor,obs.source as u8),obs);
@@ -324,7 +333,7 @@ impl Contact {
     fn best_evidence_slack(&self,t:f64,slack:f64)->Option<&Observation> {
         let slack=slack.max(0.0);
         self.evidence.values().filter(|o|o.detection!=crate::sensors::DetectionLevel::None &&
-            t-o.decider_received_at<=crate::params::TRACK_STALE_S.value+slack &&
+            t-o.decider_received_at<crate::params::TRACK_STALE_S.value+slack &&
             (o.source!=Source::Echo || t-o.sensor_received_at<crate::sensors::PING_RESOLUTION_S*2.0+slack))
             .max_by(|a,b|self.report_level(a,t).cmp(&self.report_level(b,t)).then(a.emitted_at.total_cmp(&b.emitted_at)))
     }
@@ -332,9 +341,8 @@ impl Contact {
         use crate::sensors::DetectionLevel as D;
         if o.source!=Source::Echo {return o.detection;}
         let age=t-o.sensor_received_at;
-        // A minute between emissions is slightly longer between echoes from a
-        // receding target. Coast the existing vector briefly; this is not fresh
-        // identity telemetry and does not extend the ping's stats lease.
+        // Relayed echoes can be old by the time they arrive. Their identity
+        // lease can only reduce quality, never extend the live contact window.
         if age<crate::sensors::PING_RESOLUTION_S {o.detection}
         else if age<crate::sensors::PING_RESOLUTION_S+15.0 {o.detection.min(D::Resolved)}
         else {o.detection.min(D::Approximate)}
@@ -549,7 +557,7 @@ mod tests {
             p.ingest(report,&sys);
             let offset=p.contacts[&ContactId(1)].region_offset.unwrap();
             assert!(offset.length()>1000.0);
-            for now in [1000.0,1050.0] {
+            for now in [1000.0,1000.0+crate::params::TRACK_STALE_S.value-0.1] {
                 let c=&p.contacts[&ContactId(1)];
                 let estimate=c.estimate(now,&sys).unwrap();
                 let unbiased=c.track.as_ref().unwrap().at(now,&sys);
@@ -585,10 +593,10 @@ mod tests {
             emitted_at:0.0,sensor_received_at:10.0,decider_received_at:10.0,source:Source::Emission,snr:100.0,
             measurement:Measurement::Bearing {bearing:0.4,sigma:0.01}};
         p.ingest(bearing,&sys);
-        p.ingest(Observation {detection:D::None,emitted_at:20.0,sensor_received_at:30.0,decider_received_at:30.0,..bearing},&sys);
+        p.ingest(Observation {detection:D::None,emitted_at:15.0,sensor_received_at:25.0,decider_received_at:25.0,..bearing},&sys);
         let c=&p.contacts[&ContactId(1)];
-        assert_eq!(c.detection(30.0),D::Bearing);
-        assert_eq!(c.detection(10.0+crate::params::TRACK_STALE_S.value),D::Bearing);
+        assert_eq!(c.detection(25.0),D::Bearing);
+        assert_eq!(c.detection(10.0+crate::params::TRACK_STALE_S.value),D::None);
         assert_eq!(c.detection(10.0+crate::params::TRACK_STALE_S.value+1.0),D::None);
     }
 
@@ -602,8 +610,8 @@ mod tests {
             emitted_at:90.0,sensor_received_at:receipt,decider_received_at:receipt,source:Source::Emission,snr:1e6,
             measurement:Measurement::BearingRange {bearing:0.0,range:1.0e6,sigma_range:10.0,sigma_bearing:1e-6}},&sys);
         let c=&p.contacts[&ContactId(1)];
-        let now=receipt+crate::params::TRACK_STALE_S.value+200.0;
-        assert!(c.estimate(now,&sys).is_none(),"two hundred seconds past the window is not a fresh fix");
+        let now=receipt+crate::params::TRACK_STALE_S.value+199.0;
+        assert!(c.estimate(now,&sys).is_none(),"the stale fix needs a relay timestamp");
         let steered=c.estimate_slack(now,&sys,200.0).unwrap();
         assert!((steered.pos()-Vec2::new(1.0e6,0.0)).length()<1.0);
     }
@@ -612,28 +620,29 @@ mod tests {
         use crate::sensors::DetectionLevel as D;
         let mut p=Perception::new(FactionId(0));let sys=System::default();
         let report=Observation {detection:D::Identity,contact:ContactId(1),sensor:BodyId(0),origin:Vec2::ZERO,
-            emitted_at:0.0,sensor_received_at:10.0,decider_received_at:50.0,source:Source::Echo,snr:100.0,
+            emitted_at:0.0,sensor_received_at:10.0,decider_received_at:51.0,source:Source::Echo,snr:100.0,
             measurement:Measurement::BearingRange {bearing:0.0,range:1000.0,sigma_range:0.1,sigma_bearing:1e-7}};
         p.ingest(report,&sys);
         let c=&p.contacts[&ContactId(1)];
-        assert_eq!(c.detection(50.0),D::Identity);assert_eq!(c.ping_remaining(50.0),20.0);
+        assert_eq!(c.detection(51.0),D::Identity);assert_eq!(c.ping_remaining(51.0),19.0);
         assert_eq!(c.detection(70.0),D::Resolved);assert_eq!(c.ping_remaining(70.0),0.0);
-        assert_eq!(c.detection(85.0),D::Approximate);assert!(c.resolved,"learned class remains known");
+        assert_eq!(c.detection(85.0),D::None);assert!(c.resolved,"learned class remains known");
         assert_eq!(c.detection(130.0),D::None);
         assert!(c.estimate(130.0,&sys).is_none());
     }
 
-    #[test] fn successive_receding_echoes_keep_a_solid_track_but_loss_still_expires() {
+    #[test] fn spaced_echoes_reacquire_the_same_contact_after_silence() {
         use crate::sensors::DetectionLevel as D;
         let mut p=Perception::new(FactionId(0));let sys=System::default();
         for receipt in [10.0,74.0,138.0] {
-            if receipt>10.0 {assert_eq!(p.contacts[&ContactId(1)].detection(receipt-0.01),D::Resolved);}
+            if receipt>10.0 {assert_eq!(p.contacts[&ContactId(1)].detection(receipt-0.01),D::None);}
             p.ingest(Observation {detection:D::Identity,contact:ContactId(1),sensor:BodyId(0),origin:Vec2::ZERO,
                 emitted_at:receipt-5.0,sensor_received_at:receipt,decider_received_at:receipt,source:Source::Echo,snr:100.0,
                 measurement:Measurement::BearingRange {bearing:0.0,range:1000.0,sigma_range:0.1,sigma_bearing:1e-7}},&sys);
             assert_eq!(p.contacts[&ContactId(1)].detection(receipt),D::Identity);
         }
-        assert_eq!(p.contacts[&ContactId(1)].detection(214.0),D::Approximate);
+        assert_eq!(p.contacts.len(), 1);
+        assert_eq!(p.contacts[&ContactId(1)].detection(214.0),D::None);
         assert_eq!(p.contacts[&ContactId(1)].detection(259.0),D::None);
     }
 

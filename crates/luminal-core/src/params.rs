@@ -29,10 +29,10 @@ pub const MISSILE_ACTIVE_LEAD_S: f64 = 60.0;
 pub const MISSILE_SEARCH_HALF_ANGLE: f64 = 0.17453292519943295; // ten degrees
 pub const MISSILE_BLIND_SEARCH_S: f64 = 30.0;
 
-pub const INTERCEPTOR_RANGE_LS:Param=Param {key:"interceptor.range",value:0.27*crate::units::AU/crate::units::LIGHT_SECOND,unit:"ls",commitment:Established,note:"0.27 AU outer engagement gate, further constrained by intercept geometry."};
+pub const INTERCEPTOR_RANGE_LS:Param=Param {key:"interceptor.range",value:30.0,unit:"ls",commitment:Established,note:"Outer radius of the interceptor ring on the plot."};
 pub const INTERCEPTOR_BURN_S:Param=Param {key:"interceptor.burn",value:180.0,unit:"s",commitment:Proposal,note:"Three-minute boost retained; added coast endurance extends reach without forcing excessive encounter speed."};
 pub const INTERCEPTOR_ACCEL_G:Param=Param {key:"interceptor.acceleration",value:3000.0,unit:"g",commitment:Proposal,note:"Lightweight defensive round has twice offensive-missile acceleration for terminal correction."};
-pub const INTERCEPTOR_LIFETIME_S:Param=Param {key:"interceptor.endurance",value:0.27*crate::units::AU/(INTERCEPTOR_ACCEL_G.value*crate::units::G0*180.0)+90.0,unit:"s",commitment:Proposal,note:"Boost-and-coast endurance sized for a 0.27 AU outer engagement envelope."};
+pub const INTERCEPTOR_LIFETIME_S:Param=Param {key:"interceptor.endurance",value:INTERCEPTOR_RANGE_LS.value*crate::units::LIGHT_SECOND/(INTERCEPTOR_ACCEL_G.value*crate::units::G0*INTERCEPTOR_BURN_S.value)+0.5*INTERCEPTOR_BURN_S.value,unit:"s",commitment:Proposal,note:"Endurance follows the displayed interceptor ring."};
 pub const INTERCEPTOR_LAUNCH_INTERVAL_S:Param=Param {key:"interceptor.launch_interval",value:1.0,unit:"s",commitment:Proposal,note:"Dedicated automatic defensive launcher cadence."};
 pub const INTERCEPTOR_GUIDE_S:Param=Param {key:"interceptor.guidance",value:0.1,unit:"s",commitment:Placeholder,note:"Local seeker and lateral guidance cadence."};
 pub const INTERCEPTOR_KILL_RADIUS_KM:Param=Param {key:"interceptor.kill_radius",value:100.0,unit:"km",commitment:Placeholder,note:"Abstract short-range interceptor fragmentation envelope, then velocity-dependent hit roll."};
@@ -42,8 +42,8 @@ pub const INTERCEPTOR_MAX_SPEED_C:Param=Param {key:"interceptor.max_speed",value
 pub const PD_RATE_HZ: Param=Param {key:"point_defence.rate",value:0.5,unit:"shots/s",commitment:Established,note:"Station rate. Transports cycle at half this rate and warships at one fifth."};
 pub const PD_PASS_KILL_CHANCE:Param=Param {key:"point_defence.pass_kill_chance",value:0.5,unit:"probability",commitment:Proposal,note:"Nominal cumulative laser kill chance across a complete unsaturated approach, before thermal and subsystem limits."};
 pub const PD_LASER_MAX_RANGE_LS: Param=Param {key:"point_defence.laser_last_ditch_range",value:6.0,unit:"ls",commitment:Proposal,note:"The 6 LS game range and slower recharge keep the nominal full-pass stop chance at 50%."};
-pub const PD_MAX_RANGE_LS: Param=Param {key:"point_defence.max_range",value:INTERCEPTOR_RANGE_LS.value,unit:"ls",commitment:Proposal,note:"Interceptor fire-control acquisition reaches 0.27 AU; laser firing retains its separate close-in cutoff."};
-pub const PD_SENSOR_NOISE_FLOOR: Param=Param {key:"point_defence.sensor_noise_floor",value:1e-22,unit:"W/m²",commitment:Proposal,note:"Dedicated missile fire control supports the extended envelope; local passive channel and light-time still required."};
+pub const PD_MAX_RANGE_LS: Param=Param {key:"point_defence.max_range",value:INTERCEPTOR_RANGE_LS.value,unit:"ls",commitment:Proposal,note:"Interceptors and lasers have separate range limits."};
+pub const PD_SENSOR_NOISE_FLOOR: Param=Param {key:"point_defence.sensor_noise_floor",value:1e-22,unit:"W/m²",commitment:Proposal,note:"Local missile contacts still require working sensors and light travel time."};
 pub const PD_FLASH_W: Param=Param {key:"point_defence.flash",value:1e9,unit:"W",commitment:Placeholder,note:"Detectable signature of a point-defence discharge; dedicated emplacement power is not yet in the offensive beam capacitor model."};
 
 pub const TRANSPORT_EMISSION_FACTOR: Param=Param {key:"signature.transport_baseline",value:1.0,unit:"x",commitment:Established,note:"Transport fixed emission baseline; drive and screen radiation added separately."};
@@ -281,6 +281,22 @@ pub const MISSILE_SEEKER_NOISE_FLOOR: Param = Param {
     note: "Terminal bearing seeker: a 25 kW cold target reaches SNR 3 near 1 light-second. Prototype calibration, not a full warship ranging array.",
 };
 
+pub const MISSILE_SIGHT_LS: Param = Param {
+    key: "missile.sight",
+    value: 45.0,
+    unit: "ls",
+    commitment: Proposal,
+    note: "Outer limit for a new passive missile marker. A cold round may stay hidden closer in.",
+};
+
+pub const MISSILE_PING_LS: Param = Param {
+    key: "missile.ping_sight",
+    value: 150.0,
+    unit: "ls",
+    commitment: Proposal,
+    note: "Full-strength ping can reveal a missile ahead of the passive warning band.",
+};
+
 pub const MISSILE_SIGNATURE_COLD_W: Param = Param {
     key: "missile.signature_cold",
     value: 5.0e2,
@@ -484,7 +500,7 @@ pub const ALL: &[Param] = &[
     MISSILE_RESERVE_FRACTION,
     MISSILE_TERMINAL_S,
     MISSILE_SEEKER_NOISE_FLOOR,
-    MISSILE_SIGNATURE_COLD_W,
+    MISSILE_SIGHT_LS, MISSILE_PING_LS, MISSILE_SIGNATURE_COLD_W,
     MISSILE_DRIVE_W_PER_G,
     MAGAZINE_CRUISER,
     MAGAZINE_FRIGATE,
@@ -506,8 +522,8 @@ pub const ALL: &[Param] = &[
     MISSILE_SEEKER_ANGLE_FLOOR,
 ];
 
-pub const TRACK_STALE_S: Param = Param { key: "track.stale", value: 120.0, unit: "s since receipt", commitment: Placeholder, note: "Hold automatic fire when reports stop arriving." };
-pub const HOSTILE_PING_LIFETIME_S: Param = Param { key: "sensor.hostile_ping_lifetime", value: 600.0, unit: "s since receipt", commitment: Established, note: "Orange enemy ping indication fades over ten minutes; manoeuvre envelope uses the 100g ship acceleration bound." };
+pub const TRACK_STALE_S: Param = Param { key: "track.stale", value: 20.0, unit: "s since receipt", commitment: Placeholder, note: "The last report remains live for two sensor frames." };
+pub const HOSTILE_PING_LIFETIME_S: Param = Param { key: "sensor.hostile_ping_lifetime", value: TRACK_LOST_S.value, unit: "s since receipt", commitment: Established, note: "A ping mark expires with the last-known contact." };
 pub const PASSIVE_SYSTEMATIC_FRACTION: Param = Param { key: "sensor.passive_systematic", value: 0.02, unit: "range fraction", commitment: Placeholder, note: "Persistent per-sensor contact range bias; repeated frames cannot average it away." };
 pub const ACTIVE_SYSTEMATIC_FRACTION: Param = Param { key: "sensor.active_systematic", value: 0.002, unit: "range fraction", commitment: Placeholder, note: "Persistent active-range calibration floor, shrinking with distance and signal strength." };
 pub const DIRECTION_SYSTEMATIC_RAD: Param = Param { key: "sensor.direction_systematic", value: 0.002, unit: "rad", commitment: Placeholder, note: "Persistent bearing calibration bias; triangulation retains an uncertainty floor." };
@@ -532,7 +548,7 @@ pub const PROBE_BURN_S: Param = Param {key:"probe.burn",value:6.0*3_600.0,unit:"
 pub const PROBE_SENSOR_FACTOR: Param = Param {key:"probe.sensor_factor",value:0.01,unit:"power/SNR fraction",commitment:Placeholder,note:"Weaker passive arrays and active transmitter than a warship; local observations relay home at c."};
 pub const PROBE_PING_INTERVAL_S: Param = Param {key:"probe.ping_interval",value:300.0,unit:"s",commitment:Placeholder,note:"After a probe detects a ship or station it has not resolved, it pulses on this interval to seek a range fix. A search with nothing unresolved stays silent."};
 pub const SCREEN_GLARE_W: Param = Param { key: "screen.glare_reference", value: 1e12, unit: "W", commitment: Placeholder, note: "Local thermal emission at which effective sensor noise doubles." };
-pub const TRACK_LOST_S: Param = Param { key: "track.lost", value: 600.0, unit: "s since receipt", commitment: Placeholder, note: "Track is retained for identification but no longer a firing solution." };
+pub const TRACK_LOST_S: Param = Param { key: "track.lost", value: 60.0, unit: "s since receipt", commitment: Placeholder, note: "Remove the last-known marker and retain the contact designation." };
 pub const TRACK_VELOCITY_SIGMA: Param = Param { key: "track.velocity_sigma", value: 100.0, unit: "km/s", commitment: Placeholder, note: "Velocity solution confidence threshold, in addition to multiple observations." };
 pub const BEAM_CAPACITOR_J: Param = Param { key: "beam.capacitor", value: 4.5e14, unit: "J", commitment: Placeholder, note: "Stored reactor energy; beam input includes conversion losses." };
 pub const REACTOR_W: Param = Param { key: "beam.reactor", value: 1.5e13, unit: "W", commitment: Placeholder, note: "Power allocated to recharging the beam capacitor." };

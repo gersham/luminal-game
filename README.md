@@ -107,14 +107,24 @@ Range circles are nominal envelopes: inherited velocity, target motion, fuel and
 reactor expiry determine actual reach. Fuel figures are acceleration integrals,
 not instantaneous speeds; ordinary flight remains relativistic.
 
-SRMs and terminal LRMs are always resolved. An LRM acquired during boost stays
-tracked during cruise. Otherwise its cold cruise is difficult to acquire, so
-interceptors may have no target until a ping or terminal acquisition reveals it.
-Operational passive or active sensors identify ships inside the 0.14 AU SRM
-envelope regardless of cold signature or ECM; reports still obey light delay.
-Pings automatically resolve LRMs within their effective detection radius once
-the echo returns, and extend ship resolution from 1 AU to 2 AU at full sensor
-strength. A fresh resolved ship or station echo recovers 90% of the remaining
+An amber **LAUNCH FLASH** and two rising notes tell you when you see a ship
+fire a salvo. The flash identifies the contact for five seconds. Its target
+and the number of rounds are still unknown. **N** stops on a new flash.
+
+Each missile and interceptor needs its own sighting. New passive markers appear within
+45 light-seconds at most, and a quiet round can slip closer. A ping at rating
+100 can reveal a missile within 150 light-seconds when the echo returns.
+Once acquired, its marker stays on the plot until the flight ends.
+
+A red **INBOUND** warning counts missiles closing within 45 light-seconds of
+your ship and shows the distance to the nearest one. The alarm sounds once
+for the group. Distant reports from allies stay on the map.
+Automatic interceptors have a **30 light-second** limit. The point-defence
+lasers still reach **6 light-seconds**. Hover over PD in Fire Control for both.
+
+Ships can still identify one another up close, inside 0.14 AU, even when cold.
+A full-strength ping extends the reference ship resolution range from 1 AU
+to 2 AU. A fresh resolved ship or station echo recovers 90% of the remaining
 miss chance before the outer range penalty. The final multiplier is
 `1 / (1 + (range / nominal_range)^4)`. At half range it retains 94% of the
 roll. At the range circle it retains half, even with support. An ideal LRM
@@ -298,6 +308,9 @@ AUTO smoothly ranges from 5× at 1 LS through 10× at 10 LS,
 enemy track, allowing for uncertainty and two wall-seconds of projected closure.
 Bearing-only search uses 100×; no contacts uses 1000×. Acceleration is gradual,
 deceleration quicker, and pause freezes the speed. AUTO ramps from 5× at startup.
+When a new group of missiles is inbound, AUTO immediately caps speed at
+**10× for four real seconds** to give you time to react. Pausing preserves
+the remaining time.
 Selecting 1×, 10×, 50×, 100× or 1000× switches to manual speed; combat events
 do not change manual speed. Retry restores AUTO.
 
@@ -308,7 +321,8 @@ do not change manual speed. Retry restores AUTO.
 | T | Track your command ship (default), smoothly auto-zooming to include the selected ranged target |
 | L / S | Queue an LRM / SRM at the designated contact (same launch gates as buttons) |
 | Shift+L / Shift+S | Queue all remaining LRMs / SRMs at that target; normal launch intervals still apply |
-| P | Active sensor ping |
+| P | Active sensor ping. Breaks silence and briefly lights up your ship |
+| Q | Toggle silent running with the closed eye beside Ping |
 | E / R | Cycle ECM / Screens: Auto → On → Off |
 | A | Toggle automatic active pinging: Off / Auto |
 | 1 / 2 / 3 | Close / Standoff / Flyby |
@@ -328,8 +342,10 @@ do not change manual speed. Retry restores AUTO.
 | Right-click empty space / celestial | Fly to the point / orbit the body |
 | Hover an object | Inspect details |
 
-The chart stays square in flight, rescue and replay. In combat, the clock,
-Helm and Fire Control stay on the left as you switch stations. **Overview**
+The chart is square at 16:10. On wider screens you see more space on either
+side, with the same control panel width at a given window height. This works
+in flight, rescue and replay. In combat, the clock, Helm and Fire Control
+stay on the left as you switch stations. **Overview**
 shows ship and contact readings. Select your ship readout for **Systems**
 or select a contact readout for its latest damage report. **Fleet** includes
 wing orders, probes, surrender and any mission-specific withdrawal.
@@ -356,14 +372,20 @@ level. The plume shows burn strength, reaching 60 pixels at 120 g. Manual zoom
 holds for ten seconds before automatic zoom eases back in.
 
 Shift+right-click a series of map positions to draw a flight curve. You can pause
-while plotting. The ship follows it as closely as acceleration and collision
-avoidance allow, then coasts beyond the last point. A new manoeuvre or manual
-thrust replaces the route; adding points preserves your weapon target.
+while plotting. The helm looks ahead through unevenly spaced points and lets
+the ship drift a little around the line. It coasts past the last point. A new
+manoeuvre or manual thrust replaces the route. Adding points preserves your
+weapon target. Intercept and formation orders absorb small position changes.
+Point destinations and rescue pickups still brake to a stop.
 
-- **PING:** send one active sensor pulse. Returns arrive after the round-trip
-  light delay. Successful returns grant Identity, including condition, for 60 seconds.
-  Base reach is 5 AU, reduced by damage and opposing ECM. Distant returns give
-  approximate positions; close returns resolve position.
+- **PING** sends a pulse. An opponent can see your flare before the echo
+  returns. Ship echoes arrive after the round trip and range from an
+  approximate position to an identity and condition report.
+- **Silent running** (**Q**) starts a coast, holds fire, clears queued launches
+  and suspends auto-ping, ECM and screens. The helm accepts new courses at
+  up to 5 g. Stored heat builds up. At 85% you vent, flare and restore normal
+  system modes. A manual ping, heat dump or jump also ends silence. Check the
+  eye button for the remaining time. Old orders stay cancelled.
 - **ACTIVE Auto/Off:** defaults Off. Auto repeats every 60 seconds until explicitly
   switched Off, even without contacts. Manual Ping is independent.
 - **ECM On/Off/Auto:** defaults Auto; emits while a resolved enemy ship is known.
@@ -414,18 +436,29 @@ destroys it. Generator destruction vents the field and cannot trigger overload a
 
 ### Emissivity and sensing
 
-EF is `(1 + thrust%/100) × (1 + 10 × heat/thermal-limit × dump-signature) ×
-(size/10) × (1 - stealth/100) × (1.5 if ECM emitting) ×
-(1.2 if missiles fired in the last minute) × (1.5 if beams fired in the last minute)`.
-An additional platform visibility multiplier scales the entire EF: normally ×1,
-but ×2 for the transport. Frigates use size 7; battleships 20; stations 20;
-other classes provisionally 10. Point-defence
-fire contributes. Heat and damage limit class-rated thrust.
+Hover over your ship readout to see its signature and what contributes to it.
+**Dark** can slip out of sight, **Dim** is easy to lose, **Bright** accompanies
+a sustained burn, **Flare** signals a sudden event and **Blazing** means open
+radiators. The meter describes your own emissions. It cannot tell you which
+opponents have seen you.
 
-Multiply base sensing ranges by **target EF**: passive Identity 0.1 AU,
-Resolved 1 AU, Approximate 5 AU, Bearing 20 AU; active ping detection has a
-separate 5 AU baseline, multiplied by the greater of 1 and target EF. A cold size-7, 50%-stealth frigate at full nominal thrust has EF 0.7
-with ECM off. Screens no longer multiply EF. ECM and sensor damage still reduce
+Coasting, silent running and stellar shade all reduce the steady signature.
+Thrust, stored heat and ECM increase it. A manual or automatic ping leaves a
+brief flare. Each missile that actually launches adds **0.32** to the base
+emissivity factor (EF), including automatic interceptors. The total residue
+halves every **90 game seconds**. A later shot adds its own share while older
+shots keep fading. Queuing, cancelling and going silent leave existing residue
+alone. Fire Control shows the next volley’s contribution on hover.
+
+A new sighting starts a **20 game second** live track. Without another report,
+the symbol dims and leaves a hollow last-known mark with growing uncertainty.
+The mark cannot be selected or used for guidance. At **60 seconds** it
+disappears. The log keeps the report, and a new sighting restores the contact
+number. The same clock applies to both sides, starting when each report arrives.
+
+For a reference ship at EF 1, passive Identity reaches 0.1 AU, Resolved 1 AU,
+Approximate 5 AU and Bearing 20 AU. Ping reach has a separate 5 AU baseline
+that scales up for bright ships. ECM and sensor damage can reduce
 effective ranges. Approximate contacts have a biased ellipse
 and estimated motion; resolved contacts gain class identity. Approximate passive
 and active positions share a fixed random x/y offset per contact. Their ellipse
@@ -435,12 +468,12 @@ average away that offset. Resolved positions remove the ellipse and its offset.
 Missiles launched at an ellipse aim at its center; their own resolved seeker
 fix can correct the course only within acceleration and remaining correction
 budget. A missile that cannot reach the target misses. Direction finding
-requires operational DF and excess heat, thrust, or recent weapons on the target.
+requires operational DF and a source such as a drive, unmasked heat or a recent flare.
 ECM alone does not qualify. Missiles are invisible to direction finding, including
 their seeker pings. Map bearing spikes show only the command ship's measurements.
-Damaged sensors halve their range. Ping identity expires
-60 seconds after original sensor receipt, not after an allied relay.
-Learned class identity remains; condition reports become historical.
+Damaged sensors halve their range. A ping condition report can be up to
+60 seconds old from the original receipt. It alone cannot keep a track live.
+Learned class identity persists when the contact returns.
 
 Damaged propulsion disables thrust. Damaged power disables thrust, jump, active sensors
 and weapons, while capping screens at 50%. Passive
@@ -488,7 +521,7 @@ cargo +1.98.0 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.98.0 run --locked --release -p luminal-cli -- \
   --frigate-battle 5 30 0.002 10
 
-# Cold, thrusting, screened and hot signatures across five ranges
+# Compare silent running, thrust, pings, volleys and dumping across nine ranges
 cargo +1.98.0 run --locked --release -p luminal-cli -- --sensor-sweep
 ```
 
@@ -627,9 +660,6 @@ frigates at otherwise equal signature factors. Normal heat amplification is
 `1 + heat_fraction` (1.65× at 65% heat), with a further 10× multiplier while dumping.
 Sensor ratings are Picket 80, Frigate 100, Destroyer 125, Cruiser 160, Battleship 200.
 Active/passive ranges scale by rating/100; ECM equals rating, ECCM half rating.
-
-Resolved launchers reveal missile and interceptor launches immediately. Once either is resolved,
-it remains tracked for its live flight; this gameplay exception does not expose its seeker reports.
 
 Point-defence laser batteries scale by class: Picket 1, Frigate 2, Destroyer 4,
 Cruiser 6, Battleship 8. Each warship laser fires once per ten seconds with an independent recharge

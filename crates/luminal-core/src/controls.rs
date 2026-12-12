@@ -25,6 +25,32 @@ mod tests {
             measurement:Measurement::BearingRange {bearing:0.0,range,sigma_range:0.1,sigma_bearing:1e-7}},&w.system);
     }
     #[test]
+    fn silent_running_limits_the_drive_banks_heat_and_forces_a_visible_release() {
+        use crate::signature::{SILENT_HEAT_LIMIT, SILENT_MAX_G, Signature};
+        let mut w = world();
+        let id = BodyId(0);
+        w.set_system_mode(id, ControlledSystem::Ecm, Mode::On).unwrap();
+        w.set_emcon(id, true).unwrap();
+        assert_eq!(w.bodies[0].emissivity_factors(0.).state(), Signature::Dark);
+        assert!(!w.bodies[0].controls.ecm_active);
+        w.set_thrust(id, Vec2::new(60. * G0, 0.)).unwrap();
+        assert!((w.bodies[0].trajectory.last().thrust.length() - SILENT_MAX_G * G0).abs() < 1e-9);
+        w.set_thrust(id, Vec2::ZERO).unwrap();
+        w.bodies[0].thermal.add_waste_heat(SHIP_HEAT_LIMIT_J * (SILENT_HEAT_LIMIT - 0.01));
+        w.advance_to(5.);
+        assert!(w.bodies[0].controls.emcon.is_some());
+        assert!(w.bodies[0].thermal.net_heat_flow() > 0.);
+        w.advance_to(15.);
+        let b = &w.bodies[0];
+        assert!(b.controls.emcon.is_none() && b.controls.ecm_active);
+        assert_eq!(b.emissivity_factors(15.).state(), Signature::Flare);
+        assert!(w.historical_signature(id, 5.).unwrap().silent);
+        assert!(!w.historical_signature(id, 15.).unwrap().silent);
+        assert!(b.thermal.balance_error().abs() < 1e3);
+        assert_eq!(w.notices(Some(b.faction)).iter().filter(|(_,s)|s.contains("Silent running ended")).count(),1);
+    }
+
+    #[test]
     fn transport_cruises_at_25g_then_latches_50g_on_received_resolution() {
         let mut w=world();let id=BodyId(0);
         w.system=crate::scenario::home_system();
@@ -191,6 +217,10 @@ impl World {
         if matches!(system,ControlledSystem::Active|ControlledSystem::Evade) && mode==Mode::On {return Err(OrderError::InvalidTarget);}
         let b=self.live_body_mut(id)?;
         if b.kind!=BodyKind::Ship || (system==ControlledSystem::Screens && !b.has_screen) {return Err(OrderError::Unarmed);}
+        if mode != Mode::Off && system != ControlledSystem::Evade && b.controls.emcon.is_some() {
+            self.set_emcon(id, false)?;
+        }
+        let b = &mut self.bodies[id.0 as usize];
         b.advance_thermal(t);
         match system {ControlledSystem::Evade=>b.controls.evade=mode,ControlledSystem::Ecm=>b.controls.ecm=mode,
             ControlledSystem::Screens=>{b.controls.screens=mode;if mode==Mode::Off {b.controls.screens_latched=false;}},
@@ -242,6 +272,16 @@ impl World {
         } else {None};
         let b=&mut self.bodies[id.0 as usize];
         b.advance_thermal(self.time);
+        if b.controls.emcon.is_some() && b.thermal.heat_fraction() >= crate::signature::SILENT_HEAT_LIMIT {
+            b.activity.vent_at = Some(self.time);
+            let faction=b.faction;
+            if self.decider(faction,self.time)==Some(id) {
+                self.notices.entry(faction).or_default().push((self.time,"Silent running ended · heat limit reached · venting".into()));
+            }
+            // Release recomputes controls with the restored modes.
+            let _ = self.set_emcon(id, false);
+            return;
+        }
         let previous_limit=b.drive_limit;
         if b.ship_class==Some(ShipClass::Transport) {
             b.controls.transport_alerted|=resolved_ship;
@@ -254,7 +294,7 @@ impl World {
         if aborted {
             b.jump=None;b.withdrawing=false;b.thermal.field=0.0;
         }
-        b.controls.ecm_active=auto(b.controls.ecm,resolved_ship) && b.operating_effectiveness(crate::damage::System::Ecm)>0.0;
+        b.controls.ecm_active=b.controls.emcon.is_none() && auto(b.controls.ecm,resolved_ship) && b.operating_effectiveness(crate::damage::System::Ecm)>0.0;
         b.screen_up=b.jump.is_none() && b.has_screen && b.damage.state(crate::damage::System::Screens)!=crate::damage::Condition::Destroyed
             && auto(b.controls.screens,b.controls.screens_latched);
         if !b.screen_up {b.thermal.field=0.0;} else {b.thermal.field=b.thermal.field.min(b.operating_effectiveness(crate::damage::System::Screens));}

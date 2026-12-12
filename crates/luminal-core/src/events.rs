@@ -89,7 +89,7 @@ impl World {
                 ship.autopilot = None; ship.route = None; ship.commanded = Vec2::ZERO; ship.avoidance = Avoidance { thrust: Vec2::ZERO, active: false, impossible: false };
                 ship.jump = None; ship.jump_ready_at = t; ship.withdrawing = false;
                 ship.missile = None; ship.missile_queued = [0; 2]; ship.missile_ready_at = [t; 2]; ship.missile_queue_ready_at = [t; 2];
-                ship.last_missile_launch = None; ship.launch_generation = 0;
+                ship.activity = Default::default(); ship.launch_generation = 0;
                 ship.beam_ready_at = t; ship.beam_target = None; ship.last_beam = None; ship.beam_emitted_j = 0.0;
                 ship.beam_aim = Default::default(); ship.beam_mode = Default::default(); ship.disrupted_until = 0.0;
                 ship.spinal_ready_at = t; ship.spinal_tracking = None;

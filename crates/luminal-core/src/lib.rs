@@ -13,6 +13,7 @@ pub mod scenario;
 pub mod sol;
 pub mod scheduler;
 pub mod sensors;
+pub mod signature;
 pub mod session;
 pub mod units;
 pub mod world;

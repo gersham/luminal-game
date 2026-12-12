@@ -10,14 +10,7 @@ use crate::units::G0;
 use crate::mind::Measurement;
 use std::f64::consts::PI;
 
-/// Live signature multiplier used by ship sensing.
-#[derive(Clone,Copy,Debug)]
-pub struct EmissivityFactors {
-    pub visibility_multiplier:f64,
-    pub thrust_percent:f64, pub heat_multiplier:f64,
-    pub size:f64, pub stealth:f64, pub ecm_on:bool,
-    pub recent_missiles:bool, pub recent_beams:bool,
-}
+pub use crate::signature::EmissivityFactors;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub enum DetectionLevel {None,Bearing,Approximate,Resolved,Identity}
@@ -88,18 +81,6 @@ pub fn ship_measurement(level:DetectionLevel,range:f64,bearing:f64,ef:f64)->Meas
         _=>Measurement::BearingRange {bearing,range,sigma_range:0.1,sigma_bearing:1e-7},
     }
 }
-impl EmissivityFactors {
-    pub fn direction_active(self)->bool {self.heat_multiplier>1.1 || self.thrust_percent>1e-9 || self.recent_missiles || self.recent_beams}
-    pub fn value(self)->f64 {
-        self.visibility_multiplier.max(0.0)*(1.0+self.thrust_percent.clamp(0.0,120.0)/100.0)
-            *self.heat_multiplier.max(1.0)
-            *(self.size.max(0.0)/10.0)*(1.0-self.stealth.clamp(0.0,100.0)/100.0)
-            *if self.ecm_on {1.5} else {1.0}
-            *if self.recent_missiles {1.2} else {1.0}
-            *if self.recent_beams {1.5} else {1.0}
-    }
-}
-
 /// A coast still makes a bearing once waste heat lifts the multiplier past 1.1.
 pub fn heat_keeps_a_bearing(heat_fraction:f64)->bool {1.0+heat_fraction>1.1}
 
@@ -312,16 +293,30 @@ mod tests {
 
     #[test] fn ef_ranges_activity_damage_and_ping_identity() {
         use DetectionLevel::*;
-        let cold=EmissivityFactors {visibility_multiplier:1.0,thrust_percent:0.0,heat_multiplier:1.0,size:7.0,stealth:50.0,ecm_on:false,recent_missiles:false,recent_beams:false};
-        assert!((cold.value()-0.35).abs()<1e-12);assert!(!cold.direction_active());
+        let cold=EmissivityFactors {visibility_multiplier:1.0,thrust_percent:0.0,heat_fraction:0.0,dumping:false,size:7.0,stealth:50.0,ecm_on:false,silent:false,stationary:false,ping:0.,vent:0.,launch_residue:0.,beam_glow:0.};
+        assert!((cold.value()-0.07).abs()<1e-12);assert!(!cold.direction_active());
         assert!(!heat_keeps_a_bearing(0.1));
         assert!(heat_keeps_a_bearing(0.11));
-        assert!(EmissivityFactors {heat_multiplier:1.11,..cold}.direction_active());
-        assert!(!EmissivityFactors {heat_multiplier:1.1,..cold}.direction_active());
+        assert!(EmissivityFactors {heat_fraction:0.11,..cold}.direction_active());
+        assert!(!EmissivityFactors {heat_fraction:0.1,..cold}.direction_active());
         assert!(!EmissivityFactors {ecm_on:true,..cold}.direction_active());
-        let hot=EmissivityFactors {thrust_percent:100.0,heat_multiplier:11.0,ecm_on:true,recent_missiles:true,recent_beams:true,..cold};
-        assert!((hot.value()-20.79).abs()<1e-9);
+        let hot=EmissivityFactors {thrust_percent:100.0,heat_fraction:0.1,dumping:true,ecm_on:true,launch_residue:0.32,beam_glow:1.,..cold};
+        assert!(hot.value() > cold.value()*100.);
         let au=crate::units::AU;
+        use crate::signature::Signature;
+        let seen=|f:EmissivityFactors,range:f64|ship_detection(SensorSuite::FULL,[1.,1.],0.,f.value(),range*au,f.direction_active());
+        for (ship,state,level) in [
+            (cold,Signature::Dark,None),
+            (EmissivityFactors {thrust_percent:5.,..cold},Signature::Dim,Bearing),
+            (EmissivityFactors {thrust_percent:100.,..cold},Signature::Bright,Resolved),
+            (EmissivityFactors {ping:1.,..cold},Signature::Flare,Resolved),
+            (hot,Signature::Blazing,Identity),
+        ] {
+            assert_eq!(ship.state(),state);
+            assert_eq!(seen(ship,1.),level,"{state:?}");
+        }
+        assert_eq!(seen(cold,0.25),Approximate);
+        assert_eq!(seen(EmissivityFactors {silent:true,..cold},0.25),None);
         for (range,expected) in [(0.05,Identity),(0.8,Resolved),(4.0,Approximate),(15.0,Bearing),(21.0,None)] {
             assert_eq!(ship_detection(SensorSuite::FULL,[1.0,1.0],0.0,REFERENCE_EF,range*au,true),expected);
         }

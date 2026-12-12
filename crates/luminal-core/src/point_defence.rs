@@ -71,8 +71,7 @@ impl World {
         // Use light-delayed emission, never its current truth position/velocity.
         // One picture serves every missile; fetching it solves the uplink's light path each time.
         let picture=if sensor_effectiveness.iter().any(|v|*v>0.0) {self.received_picture(id)} else {None};
-        // Retained boost tracks and mandatory SRM/terminal resolution are
-        // valid fire-control information, even when a plume is now dark.
+        // A previously acquired marker stays on the plot through dark cruise.
         let tracked:Vec<_>=self.bodies.iter().enumerate().map(|(i,target)| {
             if target.faction==faction || target.kind!=BodyKind::Missile || !target.alive_at(t) {return None;}
             picture?.contacts.get(self.association.get(&(faction,BodyId(i as u32)))?)
@@ -207,14 +206,16 @@ mod tests {
     }
 
     #[test]
-    fn interceptors_acquire_and_launch_near_point_three_au() {
-        let mut w=fixture(BodyKind::Ship,0.26*crate::units::AU);
-        w.bodies[0].interceptor_battery=Some(interceptor::Battery {rounds:20,launched:0,ready_at:0.0,status:"Ready"});
-        w.fit_point_defence(BodyId(0));
-        w.advance_to(180.0);
-        let battery=w.bodies[0].interceptor_battery.unwrap();
-        assert!(battery.launched>0,"outer-envelope acquisition and launch: {}",battery.status);
-        assert_eq!(w.bodies[0].point_defence.unwrap().shots,0,"lasers remain last ditch");
+    fn interceptors_acquire_and_launch_only_inside_the_displayed_ring() {
+        for (distance,expected) in [(31.,false),(29.,true)] {
+            let mut w=fixture(BodyKind::Ship,distance*LIGHT_SECOND);
+            w.bodies[0].interceptor_battery=Some(interceptor::Battery {rounds:20,launched:0,ready_at:0.0,status:"Ready"});
+            w.fit_point_defence(BodyId(0));
+            w.advance_to(180.0);
+            let battery=w.bodies[0].interceptor_battery.unwrap();
+            assert_eq!(battery.launched>0,expected,"{distance} ls, {}",battery.status);
+            assert_eq!(w.bodies[0].point_defence.unwrap().shots,0,"lasers remain last ditch");
+        }
     }
 
     #[test]
@@ -228,7 +229,7 @@ mod tests {
         assert_eq!(w.bodies[0].point_defence.unwrap().shots,0,"outer defence must use interceptors, not laser fire");
         let id=BodyId(w.bodies.iter().position(|b|b.interceptor.is_some()).unwrap() as u32);
         assert!(w.known_body(FactionId(0),id).is_some(),"launch must be visible before next ten-second telemetry sample");
-        assert!(defence_ring_radius(true,true)>10.0*defence_ring_radius(true,false));
+        assert!((defence_ring_radius(true,true)/LIGHT_SECOND-30.).abs()<1e-9);
     }
 
     #[test]

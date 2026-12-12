@@ -125,9 +125,8 @@ impl World {
         battery.rounds-=1; battery.launched+=1; battery.ready_at=t+INTERCEPTOR_LAUNCH_INTERVAL_S.value/effectiveness;
         battery.status="Interceptor away";
         let number=battery.launched;
-        carrier.last_missile_launch=Some(t);
         let mut body=carrier.clone();
-        body.last_missile_launch=None;
+        body.activity=Default::default();
         body.damage=crate::damage::Damage::default();
         body.name=format!("{} interceptor {number}",carrier.name);
         body.kind=BodyKind::Missile; body.controllable=false; body.armed=false;
@@ -169,7 +168,7 @@ mod tests {
         w
     }
     #[test]
-    fn resolved_launcher_reveals_interceptors_and_retains_them_until_destroyed() {
+    fn interceptors_require_a_sighting_even_when_the_launcher_is_known() {
         let mut w=fixture(123);
         let mut observer=w.bodies[0].clone();
         observer.faction=FactionId(1);
@@ -188,6 +187,10 @@ mod tests {
             source:Source::Emission,detection:sensors::DetectionLevel::Resolved,snr:100.0,
             measurement:Measurement::BearingRange {bearing:bearing_of(rel),range:rel.length(),sigma_range:1.0,sigma_bearing:1e-8}},&w.system);
         let id=w.launch_interceptor(BodyId(0),BodyId(1),fix);
+        assert!(!w.association.contains_key(&(viewer,id)));
+        // Receiving the launcher's flash does not grant a marker. Once a
+        // separate sighting arrives, keep the marker until the flight ends.
+        w.refresh_missile_contact(viewer,id);
         let contact=w.association[&(viewer,id)];
         assert_eq!(w.perceptions[&viewer].contacts[&contact].detection(0.0),sensors::DetectionLevel::Resolved);
         w.time=TRACK_LOST_S.value+100.0;
@@ -253,18 +256,20 @@ mod tests {
     }
 
     #[test]
-    fn reach_and_launch_gate_cover_point_three_au() {
+    fn interceptor_ring_stops_at_thirty_light_seconds() {
         let current=reach(INTERCEPTOR_LIFETIME_S.value);
-        assert!((current/(0.27*AU)-1.0).abs()<1e-10);
-        assert!((nominal_range()/AU-0.27).abs()<1e-10);
+        assert!((current/LIGHT_SECOND-30.).abs()<1e-10);
+        assert!((nominal_range()/LIGHT_SECOND-30.).abs()<1e-10);
+        assert!(engagement(State {pos:Vec2::ZERO,vel:Vec2::ZERO},
+            State {pos:Vec2::new(current*1.001,0.0),vel:Vec2::ZERO}).is_none());
         assert!(engagement(State {pos:Vec2::ZERO,vel:Vec2::ZERO},
             State {pos:Vec2::new(current*0.999,0.0),vel:Vec2::ZERO}).is_some());
     }
     #[test]
-    fn long_range_head_on_interceptor_actually_boosts() {
+    fn outer_ring_head_on_interceptor_actually_boosts() {
         let mut w=fixture(123);
         let origin=w.state(BodyId(0),0.0).unwrap().pos;
-        let target=State {pos:origin+Vec2::new(0.25*AU,0.0),vel:Vec2::new(-0.06*C,0.0)};
+        let target=State {pos:origin+Vec2::new(29.*LIGHT_SECOND,0.0),vel:Vec2::new(-0.06*C,0.0)};
         w.bodies[1].trajectory=Trajectory::new(0.0,target);
         let fix=sensors::SeekerFix::update(None,0.0,target.pos,target.vel);
         let id=w.launch_interceptor(BodyId(0),BodyId(1),fix);
@@ -272,12 +277,12 @@ mod tests {
         assert!(w.state(id,w.time()).unwrap().vel.x>100.0,"must accelerate into the coast intercept, not wait at the carrier");
     }
     #[test]
-    fn long_range_coasting_threat_can_be_physically_intercepted() {
+    fn outer_ring_coasting_threat_can_be_physically_intercepted() {
         let mut kills=0;
         for seed in 0..4 {
             let mut w=fixture(seed);
             let origin=w.state(BodyId(0),0.0).unwrap().pos;
-            let target=State {pos:origin+Vec2::new(0.25*AU,0.0),vel:Vec2::new(-0.06*C,0.0)};
+            let target=State {pos:origin+Vec2::new(29.*LIGHT_SECOND,0.0),vel:Vec2::new(-0.06*C,0.0)};
             w.bodies[1].trajectory=Trajectory::new(0.0,target);
             let fix=sensors::SeekerFix::update(None,0.0,target.pos,target.vel);
             let id=w.launch_interceptor(BodyId(0),BodyId(1),fix);
@@ -285,10 +290,10 @@ mod tests {
             assert!(!w.bodies[id.0 as usize].alive_at(w.time()));
             if w.losses.iter().any(|l|l.body==BodyId(1) && matches!(l.cause,LossCause::Interceptor {..})) {kills+=1;}
         }
-        assert!(kills>0,"long-range guidance must actually reach the kill envelope");
+        assert!(kills>0,"outer ring guidance must reach the kill envelope");
     }
     #[test]
-    fn long_range_local_fire_control_can_kill_a_coasting_threat() {
+    fn distant_coasting_threat_must_close_before_defence_begins() {
         let mut kills=0;
         for seed in 0..16 {
             let mut w=fixture(seed);
@@ -296,10 +301,12 @@ mod tests {
             let origin=w.state(BodyId(0),0.0).unwrap().pos;
             w.bodies[1].trajectory=Trajectory::new(0.0,State {pos:origin+Vec2::new(0.25*AU,0.0),vel:Vec2::new(-0.06*C,0.0)});
             w.fit_point_defence(BodyId(0));
+            w.advance_to(1450.);
+            assert_eq!(w.bodies[0].interceptor_battery.unwrap().launched,0);
             w.advance_to(2300.0);
             if w.losses.iter().any(|l|l.body==BodyId(1) && matches!(l.cause,LossCause::Interceptor {..})) {kills+=1;}
         }
-        assert!(kills>=6,"received local measurements must support long-range interception: {kills}/16");
+        assert!(kills>=6,"approaching threat should still be intercepted after crossing the ring: {kills}/16");
     }
 
     #[test]
@@ -330,7 +337,7 @@ mod tests {
         assert!(engagement(own,State {pos:Vec2::new(5000.0,0.0),vel:Vec2::ZERO}).is_some());
         assert!(engagement(own,State {pos:Vec2::new(0.31*AU,0.0),vel:Vec2::ZERO}).is_none());
         assert!(engagement(own,State {pos:Vec2::new(LIGHT_SECOND,0.0),vel:Vec2::new(0.1*C,0.0)}).is_none());
-        assert!(engagement(own,State {pos:Vec2::new(0.27*AU,0.0),vel:Vec2::new(-0.12*C,0.0)}).is_some());
+        assert!(engagement(own,State {pos:Vec2::new(29.*LIGHT_SECOND,0.0),vel:Vec2::new(-0.12*C,0.0)}).is_some());
         assert!(engagement(own,State {pos:Vec2::new(LIGHT_SECOND,0.0),vel:Vec2::new(-0.5*C,0.0)}).is_none());
         assert_eq!(hit_probability(0.0),0.60);
         let mut random=crate::rng::Rng::stream(1701,42);

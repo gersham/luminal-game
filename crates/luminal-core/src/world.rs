@@ -150,7 +150,7 @@ pub struct Body {
     pub jump:Option<jump::JumpState>,
     pub jump_ready_at:f64,
     pub controls:controls::Controls,
-    pub last_missile_launch:Option<f64>,
+    pub activity:crate::signature::Activity,
     pub ship_class: Option<ShipClass>,
     pub facing:f64,
     pub turn_target:f64,
@@ -252,17 +252,23 @@ impl Body {
         snapshot
     }
     pub fn emissivity_factors(&self,t:f64)->sensors::EmissivityFactors {
-        let recent=|at:Option<f64>|at.is_some_and(|at|t>=at && t-at<60.0);
+        let flash = |at| crate::signature::Activity::flash(at, t);
         let size=if self.kind==BodyKind::Station {20.0} else {match self.ship_class {Some(class)=>7.0*class.scale().cbrt(),_=>10.0}};
         let nominal=crate::units::G0*if self.ship_class==Some(ShipClass::Transport) {50.0} else {SHIP_MAX_ACCEL_G.value};
         sensors::EmissivityFactors {
             visibility_multiplier:self.visibility_multiplier,
             thrust_percent:100.0*self.trajectory.thrust_at(t).unwrap_or(Vec2::ZERO).length()/nominal,
-            heat_multiplier:self.thermal.signature_multiplier(),
+            heat_fraction: self.thermal.heat_fraction(),
+            dumping: self.thermal.dumping,
             size,stealth:100.0*(1.0-self.baseline_emission_factor.clamp(0.0,1.0)),
             ecm_on:self.ecm_strength()>0.0,
-            recent_missiles:recent(self.last_missile_launch),
-            recent_beams:recent(self.last_beam.map(|(t,_,_)|t)) || recent(self.point_defence.and_then(|p|p.last_shot.map(|(t,_,_)|t))),
+            silent: self.controls.emcon.is_some(),
+            stationary: self.kind == BodyKind::Station,
+            ping: flash(self.activity.ping_at),
+            vent: flash(self.activity.vent_at),
+            launch_residue: self.activity.residue(t),
+            beam_glow: flash(self.last_beam.map(|(t,_,_)|t))
+                .max(flash(self.point_defence.and_then(|p|p.last_shot.map(|(t,_,_)|t)))),
         }
     }
     pub fn emissivity_in_system(&self,t:f64,system:&System)->sensors::EmissivityFactors {
@@ -312,7 +318,13 @@ impl Body {
         for (end,thrust) in intervals {
             let heat=if self.kind==BodyKind::Ship {crate::thermal::Thermal::drive_power(thrust/self.heat_rated_accel())*self.thermal.capacity_scale} else {0.0};
             let jump_heat=if matches!(self.jump,Some(jump::JumpState::Spooling {..})) {jump::spool_power(self.thermal.capacity_scale)} else {0.0};
-            self.thermal.advance_with_drive(end,self.screen_up && screen>0.0,power,screen,heat+jump_heat);
+            // Running silent stores the heat that would normally escape, plus
+            // a continuous load even on a coast. Include it in the heat gauge.
+            let retained = if self.controls.emcon.is_some() {
+                self.thermal.baseline_cooling() + self.thermal.heat_j / HULL_COOLING_S.value
+                    + SHIP_HEAT_LIMIT_J * self.thermal.capacity_scale * crate::signature::SILENT_HEAT_PER_S
+            } else { 0. };
+            self.thermal.advance_with_drive(end,self.screen_up && screen>0.0,power,screen,heat+jump_heat+retained);
         }
         self.thermal.advance_scaled(t,self.screen_up && screen>0.0,power,screen);
     }
@@ -355,6 +367,11 @@ impl Body {
         // Cruise policy also applies to avoidance and automatic evasion, which
         // otherwise bypass the navigation drive limit.
         if self.ship_class==Some(ShipClass::Transport) && !self.controls.transport_alerted {physical.min(25.0*crate::units::G0)} else {physical}
+    }
+    pub fn navigation_accel(&self) -> f64 {
+        let limit = self.max_accel().min(self.drive_limit);
+        if self.controls.emcon.is_some() { limit.min(crate::signature::SILENT_MAX_G * crate::units::G0) }
+        else { limit }
     }
     pub fn unheated_max_accel(&self) -> f64 {
         self.operating_effectiveness(crate::damage::System::Propulsion)*crate::units::G0
@@ -744,7 +761,7 @@ impl World {
                 let trajectory = ballistic_history(&system, spec.state, spec.thrust, history_s);
                 Body {beam_aim:weapon_fit::BeamAim::Hull,beam_mode:BeamMode::Damage,disrupted_until:0.0,display_class:None,withdrawing:false,
                     jump:None,jump_ready_at:0.0,step_generation:0,
-                    controls:controls::Controls::default(),last_missile_launch:None,
+                    controls:controls::Controls::default(),activity:Default::default(),
                     ship_class: (spec.kind==BodyKind::Ship).then_some(ShipClass::Frigate),
                     facing:0.0,turn_target:0.0,facing_at:0.0,spinal_ready_at:0.0,spinal_tracking:None,
                     interceptor_battery:None,interceptor:None,
@@ -891,9 +908,11 @@ impl World {
         if b.kind!=BodyKind::Ship {return Err(OrderError::InvalidTarget);}
         if b.damage.lifeless() {return Err(OrderError::PowerOrHeat);}
         b.advance_thermal(t);
+        if enabled && b.controls.emcon.is_some() { self.set_emcon(id, false)?; }
+        let b = &mut self.bodies[id.0 as usize];
         b.thermal.dumping=enabled;
-        self.snapshot_platform(id,t);
         self.guide(id);
+        self.snapshot_platform(id,t);
         Ok(())
     }
 
@@ -903,6 +922,7 @@ impl World {
         b.commanded = thrust;
         b.autopilot = None;
         self.guide(id);
+        self.snapshot_platform(id,self.time);
         Ok(())
     }
 
@@ -973,7 +993,7 @@ impl World {
     fn nearest_hostile_delta(&self,id:BodyId,from:Vec2)->Option<Vec2> {
         let faction=self.body(id)?.faction;
         self.received_picture(id)?.contacts.values()
-            .filter(|c|self.time-c.last.decider_received_at<=TRACK_STALE_S.value
+            .filter(|c|self.time-c.last_received_at()<TRACK_STALE_S.value
                 && !self.refinement.retired_contacts.contains(&(faction,c.id)))
             .filter(|c|!c.resolved || self.body_for_contact(faction,c.id)
                 .is_some_and(|other|self.bodies[other.0 as usize].kind==BodyKind::Ship))
@@ -988,7 +1008,7 @@ impl World {
         let faction=self.body(id)?.faction;
         let mut best:Option<(f64,f64,f64)>=None;
         for contact in self.received_picture(id)?.contacts.values() {
-            if self.time-contact.last.decider_received_at>TRACK_STALE_S.value
+            if self.time-contact.last_received_at()>=TRACK_STALE_S.value
                 || self.refinement.retired_contacts.contains(&(faction,contact.id)) {continue;}
             if contact.resolved && !self.body_for_contact(faction,contact.id)
                 .is_some_and(|other|self.bodies[other.0 as usize].kind==BodyKind::Ship) {continue;}
@@ -1158,7 +1178,7 @@ impl World {
             InterceptTarget::Contact(c) => {
                 let has_track = self.received_picture(id).and_then(|p| p.contacts.get(&c)).is_some_and(|c|
                     c.usable_track(t).is_some() || (match_velocity && c.detection(t)>=sensors::DetectionLevel::Bearing
-                        && t-c.last.decider_received_at<=TRACK_STALE_S.value));
+                        && t-c.last_received_at()<TRACK_STALE_S.value));
                 if !has_track {
                     return Err(OrderError::NoTrack);
                 }
@@ -1214,7 +1234,7 @@ impl World {
         let t = self.time;
         let b = self.live_body_mut(id)?;
         let s = b.trajectory.state_at(t).unwrap();
-        let limit = b.max_accel().min(b.drive_limit);
+        let limit = b.navigation_accel();
         let frame = self.system.frame_for(s.pos, t);
         let v_rel = s.vel - self.system.state(frame, t).vel;
         let stop_distance = v_rel.dot(v_rel) / (2.0 * 0.8 * limit);
@@ -1305,7 +1325,6 @@ impl World {
         let fired = self.bodies.iter().filter(|m| m.missile.is_some_and(|ms| ms.launcher == id)).count() + 1;
         let b = &mut self.bodies[id.0 as usize];
         b.magazine[payload.index()] -= 1;
-        b.last_missile_launch=Some(t);
         b.missile_ready_at[payload.index()] = t + payload.launch_interval();
         let name = format!("{} M{fired}", b.name);
         let mut start = b.trajectory.state_at(t).expect("alive");start.pos=start.pos+offset;
@@ -1313,7 +1332,7 @@ impl World {
         let mid = BodyId(self.bodies.len() as u32);
         self.bodies.push(Body {beam_aim:weapon_fit::BeamAim::Hull,beam_mode:BeamMode::Damage,disrupted_until:0.0,display_class:None,withdrawing:false,
             jump:None,jump_ready_at:0.0,step_generation:0,
-            controls:controls::Controls::default(),last_missile_launch:None,
+            controls:controls::Controls::default(),activity:Default::default(),
             ship_class: None,facing:0.0,turn_target:0.0,facing_at:0.0,spinal_ready_at:0.0,spinal_tracking:None,
             damage:crate::damage::Damage::default(),
             interceptor_battery:None,interceptor:None,
@@ -1704,7 +1723,7 @@ impl World {
         }
         let Some(s) = b.trajectory.state_at(t) else { return };
         let max_accel = b.max_accel();
-        let limit = if matches!(b.autopilot.map(|a|a.order),Some(Order::Evade(_))) {max_accel} else {max_accel.min(b.drive_limit)};
+        let limit = if matches!(b.autopilot.map(|a|a.order),Some(Order::Evade(_))) {max_accel} else {b.navigation_accel()};
         // No drive authority means ballistic drift, including collision avoidance.
         // Keep the standing order so guidance can resume after repairs.
         if max_accel<=0.0 {
@@ -1716,7 +1735,7 @@ impl World {
         }
         // Use received tracks only. Prioritize the earliest predicted close approach.
         let incoming=if b.controls.evade==controls::Mode::Auto || matches!(b.autopilot.map(|a|a.order),Some(Order::Evade(_))) {self.received_picture(id).map(|picture|picture.contacts.values().filter(|c|
-            c.resolved && !self.refinement.retired_contacts.contains(&(b.faction,c.id)) && t-c.last.decider_received_at<=TRACK_STALE_S.value &&
+            c.resolved && !self.refinement.retired_contacts.contains(&(b.faction,c.id)) && t-c.last_received_at()<TRACK_STALE_S.value &&
             self.body_for_contact(b.faction,c.id).is_some_and(|other|self.bodies[other.0 as usize].kind==BodyKind::Missile && self.bodies[other.0 as usize].interceptor.is_none()))
             .filter_map(|c| {
                 let track=c.estimate(t,&self.system)?;
@@ -1757,7 +1776,7 @@ impl World {
             Some(Order::Evade(target))=>if let Some((_,plan))=evasion {(plan.direction*limit,Some(AutopilotStatus::Manoeuvring))} else {
                 let threat=match target {
                     InterceptTarget::Contact(c)=>self.received_picture(id).and_then(|p|p.contacts.get(&c))
-                        .filter(|c|t-c.last.decider_received_at<=TRACK_STALE_S.value)
+                        .filter(|c|t-c.last_received_at()<TRACK_STALE_S.value)
                         .and_then(|c|c.estimate(t,&self.system)).map(|tr|tr.pos()),
                     InterceptTarget::Own(other)=>self.known_body(b.faction,other).and_then(|known|known.trajectory.state_at(t)).map(|st|st.pos),
                 };
@@ -1800,7 +1819,7 @@ impl World {
                 match self.received_picture(id).and_then(|p|p.contacts.get(&target))
                     .and_then(|c|c.estimate(t,&self.system)).map(|tr|tr.at(t,&self.system)) {
                     Some(tr)=>{
-                        let approach=autopilot::move_to(s,State {pos:tr.pos()+offset,vel:tr.vel()},tr.accel()-self.system.gravity(s.pos,t),limit);
+                        let approach=autopilot::move_to(s,State {pos:tr.pos()+offset,vel:tr.vel()},tr.accel()-self.system.gravity(s.pos,t),limit).on_track(100.0);
                         let holding=approach.gap.abs()<0.01*crate::units::LIGHT_SECOND && approach.rel_speed<1.0;
                         (approach.thrust,Some(if holding {AutopilotStatus::Holding} else {AutopilotStatus::Closing {eta:approach.eta,range:approach.gap}}))
                     },
@@ -1848,7 +1867,7 @@ impl World {
                     None => {
                         let bearing=if let InterceptTarget::Contact(c)=target {
                             self.received_picture(id).and_then(|p|p.contacts.get(&c))
-                                .filter(|c|t-c.last.decider_received_at<=TRACK_STALE_S.value+slack)
+                                .filter(|c|t-c.last_received_at()<TRACK_STALE_S.value+slack)
                                 .map(|c|match c.last.measurement {Measurement::Bearing {bearing,..}|Measurement::BearingRange {bearing,..}=>bearing})
                         } else {None};
                         if !flyby && !matches!(b.autopilot.map(|a|a.order),Some(Order::CombatRange(..))) && let Some(bearing)=bearing {
@@ -1880,6 +1899,9 @@ impl World {
                             Some(range) => autopilot::keep_range(s, ts, ff, range, limit),
                             None => autopilot::rendezvous(s, ts, ff, limit),
                         };
+                        let r = if matches!(target, InterceptTarget::Contact(_)) {
+                            r.on_track(if keep.is_some() { 100.0 } else { 20.0 })
+                        } else { r };
                         let holding = r.gap.abs() < keep.map_or(0.5*autopilot::STANDOFF_KM,|r|(r*0.01).max(500.0)) && r.rel_speed < 1.0;
                         let status = if holding { AutopilotStatus::Holding } else { AutopilotStatus::Closing { eta: r.eta, range: r.gap } };
                         (r.thrust, Some(status))
@@ -1943,8 +1965,13 @@ impl World {
         } else if avoidance.impossible && !b.avoidance.impossible {
             raised.push(AlertKind::CollisionUnavoidable(id));
         }
-        let direction=b.spinal_tracking.unwrap_or(avoidance.thrust);
-        b.face_toward(t,direction);
+        // Small trim corrections can be flown without turning the entire hull.
+        // Explicit steering, avoidance and large braking turns still take priority.
+        let trim = b.autopilot.is_some() && !automatic_evasion && !avoidance.active
+            && avoidance.thrust.length() < (limit * 0.02).min(crate::units::G0);
+        if let Some(direction) = b.spinal_tracking.or((!trim).then_some(avoidance.thrust)) {
+            b.face_toward(t,direction);
+        }
         b.avoidance = avoidance;
         if b.trajectory.last().thrust != avoidance.thrust {
             b.trajectory.set_thrust(t, avoidance.thrust).expect("orders apply at current time");
@@ -1967,6 +1994,8 @@ impl World {
         let pending = (0..self.bodies.len()).filter(|&j| self.bodies[j].faction!=b.faction && self.bodies[j].alive_at(t)).map(|j| BodyId(j as u32)).collect();
         let power_w=ACTIVE_PING_POWER_W.value * active * (b.sensor_rating()/100.0).powi(2) * if matches!(b.kind,BodyKind::Probe|BodyKind::Missile) { PROBE_SENSOR_FACTOR.value } else { 1.0 };
         self.pings.push(Ping { emitter: id, signature_w, front, pending, power_w,search_heading:b.missile.map(|m|m.search_heading) });
+        if b.controls.emcon.is_some() && b.kind == BodyKind::Ship { let _ = self.set_emcon(id, false); }
+        self.bodies[id.0 as usize].activity.ping_at = Some(t);
         // Capture same-tick thrust/screens so later receivers see the emission-time signature.
         self.snapshot_platform(id,t);
         self.ping_emissions.push((id, front));
@@ -2192,6 +2221,7 @@ impl World {
         if up {self.ensure_not_jumping(id)?;}
         if !self.live_body_mut(id)?.has_screen { return Err(OrderError::Unarmed); }
         if up && self.live_body_mut(id)?.operating_effectiveness(crate::damage::System::Screens)==0.0 {return Err(OrderError::PowerOrHeat);}
+        if up {self.set_emcon(id, false)?;}
         let t=self.time;
         let b=self.live_body_mut(id)?;
         b.advance_thermal(t);
@@ -2480,18 +2510,16 @@ impl World {
                 / (1.0 + receiver.thermal.emission() / SCREEN_GLARE_W.value)
                 * if matches!(receiver.kind,BodyKind::Probe|BodyKind::Missile) { PROBE_SENSOR_FACTOR.value } else { 1.0 };
             let ship_target=matches!(self.bodies[echo.target.0 as usize].kind,BodyKind::Ship|BodyKind::Station);
-            let lrm_target=self.bodies[echo.target.0 as usize].missile.is_some_and(|m|m.payload==Payload::Nuclear)
-                && matches!(receiver.kind,BodyKind::Ship|BodyKind::Station);
-            let deterministic=ship_target || lrm_target;
-            let detection=if lrm_target {
-                let reach=sensors::ping_range(1.0)*receiver.sensor_rating()/100.0
+            let missile_target=self.bodies[echo.target.0 as usize].kind==BodyKind::Missile;
+            let deterministic=ship_target || missile_target;
+            let detection=if missile_target {
+                let reach=MISSILE_PING_LS.value*crate::units::LIGHT_SECOND*receiver.sensor_rating()/100.0
                     *receiver.operating_effectiveness(crate::damage::System::Active);
                 if echo.out_km.max(back_km)<=reach {sensors::DetectionLevel::Resolved} else {sensors::DetectionLevel::None}
             } else if ship_target {
                 self.through_terrain(self.detect_ship(echo.emitter,echo.target,echo.front.t_emit,echo.out_km.max(back_km),true),echo.emitter,rx,echo.front.origin,t_rx,true)
             } else if sensors::echo_resolvable(snr) {sensors::DetectionLevel::Resolved} else {sensors::DetectionLevel::Bearing};
             let resolved=detection>=sensors::DetectionLevel::Resolved;
-            if self.bodies[echo.target.0 as usize].interceptor.is_some() && !resolved {continue;}
             if detection==sensors::DetectionLevel::None || (!deterministic && (snr<9.0 || (!resolved && !sensors::detected(snr, &mut self.rng)))) {
                 continue;
             }
@@ -2566,6 +2594,9 @@ impl World {
                 }
                 let thrust = b.trajectory.thrust_at(t_e).unwrap_or(Vec2::ZERO);
                 let range = (src.pos - me.pos).length();
+                // Knowing the launcher does not reveal a distant salvo. Once seen,
+                // a marker persists through cruise via refresh_resolved_missiles.
+                if b.kind==BodyKind::Missile && range>MISSILE_SIGHT_LS.value*crate::units::LIGHT_SECOND {continue;}
                 let countermeasures=(1.0+eccm)/(1.0+self.historical_ecm(BodyId(ti as u32),t_e));
                 let measured=if matches!(b.kind,BodyKind::Ship|BodyKind::Station) {
                     let ef=self.historical_ef(BodyId(ti as u32),t_e);
@@ -2662,10 +2693,13 @@ impl World {
             let faction = self.bodies[obs.sensor.0 as usize].faction;
             if self.decider(faction,t).is_none_or(|id|self.bodies[id.0 as usize].operating_effectiveness(crate::damage::System::Mind)==0.0) {continue;}
             self.observe_damage(&obs);
+            self.observe_launch_flare(faction, &obs);
             if obs.detection > crate::sensors::DetectionLevel::None {self.note_sighting(faction, obs.contact, obs.decider_received_at, obs.detection);}
             let sys = &self.system;
             if let Some(p) = self.perceptions.get_mut(&faction) {
-                let new = !p.contacts.contains_key(&obs.contact);
+                let new = obs.detection != sensors::DetectionLevel::None
+                    && (self.refinement.lost_tracks.remove(&(faction, obs.contact))
+                        || !p.contacts.contains_key(&obs.contact));
                 p.ingest(obs, sys);
                 if obs.source == Source::Ping {
                     let tr = p.contacts.get(&obs.contact).and_then(|c| c.track.as_ref());
@@ -2868,6 +2902,15 @@ mod tests {
         assert!(w.escort_screen_offset(escort,Vec2::ZERO).is_none());
     }
 
+    // Keep the fixture reporting when a test spans more than one live window.
+    fn repeat_fix(w: &mut World, contact: ContactId) {
+        let p = w.perceptions.get_mut(&FactionId(0)).unwrap();
+        let last = p.contacts[&contact].last;
+        p.ingest(Observation {
+            emitted_at: w.time, sensor_received_at: w.time, decider_received_at: w.time, ..last
+        }, &w.system);
+    }
+
     fn ingest_ahead(w:&mut World,target:BodyId,range:f64) {
         let f=FactionId(0);
         let contact=w.contact_id(f,target);
@@ -2877,6 +2920,8 @@ mod tests {
             measurement:Measurement::BearingRange {bearing:0.0,range,sigma_bearing:1e-10,sigma_range:1e-3},
             snr:1e9,source:Source::Echo,
         },&w.system);
+        w.advance_to(19.);
+        repeat_fix(w, contact);
     }
 
     #[test]
@@ -2894,7 +2939,7 @@ mod tests {
         w.set_station(BodyId(2),BodyId(0),Vec2::new(-0.09*AU,-0.02*AU)).unwrap();
         ingest_ahead(&mut w,BodyId(3),2.0*AU);
         // The picture is snapshotted every sensor frame and still has to cross to the wing.
-        w.advance_to(40.0);
+        w.advance_to(38.0);
         let admiral=w.state(BodyId(0),w.time()).unwrap();
         let cruiser=w.screen_station(BodyId(1),BodyId(0),Vec2::new(-0.05*AU,0.0),admiral);
         let frigate=w.screen_station(BodyId(2),BodyId(0),Vec2::new(-0.09*AU,0.0),admiral);
@@ -2918,7 +2963,7 @@ mod tests {
         close.set_station(BodyId(1),BodyId(0),Vec2::new(-0.05*AU,0.0)).unwrap();
         close.set_station(BodyId(2),BodyId(0),Vec2::new(-0.09*AU,0.0)).unwrap();
         ingest_ahead(&mut close,BodyId(3),0.1*AU);
-        close.advance_to(40.0);
+        close.advance_to(38.0);
         let admiral=close.state(BodyId(0),close.time()).unwrap();
         let cruiser=close.screen_station(BodyId(1),BodyId(0),Vec2::new(-0.05*AU,0.0),admiral);
         let frigate=close.screen_station(BodyId(2),BodyId(0),Vec2::new(-0.09*AU,0.0),admiral);
@@ -2977,6 +3022,8 @@ mod tests {
         // Drop the accidental self-association so the bearing stays an unresolved contact.
         w.association.clear();
         w.reverse_association.clear();
+        w.advance_to(25.);
+        repeat_fix(&mut w, contact);
         w.advance_to(40.0);
         let Order::Follow {offset:live,..}=w.bodies[1].autopilot.unwrap().order else {panic!("station")};
         let angle=live.y.atan2(live.x).to_degrees();
@@ -3934,9 +3981,9 @@ mod tests {
     }
 
     #[test]
-    fn resolved_launcher_reveals_launch_and_missile_tracking_persists() {
+    fn resolved_launcher_flares_without_giving_away_rounds_and_acquired_markers_persist() {
         let (mut w,target)=beam_trial();
-        // The target sees the launcher resolved; launch information is immediate.
+        // The target already has a full track on the launcher.
         let launcher=w.contact_id(FactionId(1),BodyId(0));
         let origin=w.state(BodyId(1),w.time).unwrap().pos;
         let rel=w.state(BodyId(0),w.time).unwrap().pos-origin;
@@ -3945,6 +3992,9 @@ mod tests {
             source:Source::Emission,detection:sensors::DetectionLevel::Resolved,snr:100.0,
             measurement:Measurement::BearingRange {bearing:bearing_of(rel),range:rel.length(),sigma_range:1.0,sigma_bearing:1e-8}},&w.system);
         let missile=w.launch(BodyId(0),target,Payload::Nuclear).unwrap();
+        assert!(w.bodies[0].activity.residue(w.time)>0.);
+        assert!(!w.association.contains_key(&(FactionId(1),missile)));
+        w.refresh_missile_contact(FactionId(1),missile);
         let contact=w.association[&(FactionId(1),missile)];
         assert_eq!(w.perceptions[&FactionId(1)].contacts[&contact].detection(w.time),sensors::DetectionLevel::Resolved);
         // No further launcher evidence or sensor acquisition is needed.
@@ -3956,6 +4006,25 @@ mod tests {
         w.bodies[0].missile_ready_at[Payload::Nuclear.index()]=w.time;
         let hidden=w.launch(BodyId(0),target,Payload::Nuclear).unwrap();
         assert!(!w.association.contains_key(&(FactionId(1),hidden)),"expired launcher resolution must not expose a new launch");
+    }
+
+    #[test]
+    fn only_actual_launches_add_residue_and_silence_cannot_erase_it() {
+        let (mut w, c) = beam_trial();
+        let id = BodyId(0);
+        w.bodies[0].ship_class = Some(ShipClass::Cruiser);
+        w.bodies[0].magazine = [20, 20];
+        w.queue_launch(id, c, Payload::Nuclear).unwrap();
+        let first = w.historical_signature(id, 0.).unwrap().launch_residue;
+        let mut single = crate::signature::Activity::default();
+        single.launch(0.);
+        assert!((first - 6. * single.residue(0.)).abs() < 1e-9);
+        w.queue_launch(id, c, Payload::Nuclear).unwrap();
+        assert_eq!(w.bodies[0].activity.residue(0.), first);
+        w.set_emcon(id, true).unwrap();
+        assert_eq!(w.bodies[0].missile_queued, [0, 0]);
+        assert_eq!(w.bodies[0].emissivity_factors(0.).launch_residue, first);
+        assert_eq!(w.bodies[0].activity.residue(crate::signature::RESIDUE_HALF_LIFE_S), first * 0.5);
     }
 
     #[test]
@@ -4024,8 +4093,11 @@ mod tests {
         b.facing=std::f64::consts::PI;b.turn_target=b.facing;
         assert_eq!(w.fire_spinal(BodyId(0),c),Err(OrderError::InvalidTarget));
         w.bodies[0].face_toward(0.0,Vec2::new(1.0,0.0));w.time=30.0;
+        repeat_fix(&mut w, c);
         assert_eq!(w.fire_spinal(BodyId(0),c),Err(OrderError::InvalidTarget));
-        w.time=60.0;assert!(w.fire_spinal(BodyId(0),c).is_ok());
+        w.time=60.0;
+        repeat_fix(&mut w, c);
+        assert!(w.fire_spinal(BodyId(0),c).is_ok());
         assert_eq!(w.bodies[0].spinal_ready_at,180.0);
         assert!(w.combat_events(None).iter().any(|e|e.kind==CombatKind::SpinalPulse && e.aim.is_some()));
         assert_eq!(w.bodies[0].beam_emitted_j,40.0*SHIP_BEAM_ENERGY_J.value);
@@ -4544,7 +4616,7 @@ mod tests {
             ship("Observer",1,base+Vec2::new(range,0.0),Vec2::ZERO,Vec2::ZERO),
         ],3000.0,42);
         for _ in 0..8 {assert!(w.ping(BodyId(0)));}
-        w.advance_to(range/crate::units::C+40.0);
+        w.advance_to(range/crate::units::C+10.0);
         let p=w.perception(FactionId(1)).unwrap();
         let pings:Vec<_>=p.log.iter().filter(|o|o.source==Source::Ping).collect();
         assert!(pings.iter().any(|o|o.detection==D::Resolved && matches!(o.measurement,Measurement::BearingRange {..})));

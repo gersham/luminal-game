@@ -1,6 +1,7 @@
-//! The command deck is the height of the chart. Only the information bay
+//! The command deck runs down the left edge. Only the information bay
 //! switches stations. Time, helm and fire controls keep their hit boxes.
 mod icons;
+mod signature;
 use super::*;
 use egui::{Align2 as Align, FontId, Painter, Response};
 pub(super) use icons::Icon;
@@ -15,7 +16,11 @@ pub(super) enum Station {
     Contact,
 }
 
+// At 16:10 the 720-point layout has a 432-point deck and a square chart.
+// Keep the deck at that width as the chart gains horizontal space.
+const PANEL_WIDTH: f32 = 432.;
 const MIN_PANEL: f32 = 400.;
+const MIN_CHART_HEIGHT: f32 = 0.70;
 const PAD: f32 = 17.;
 const HEADER: f32 = 43.;
 const CLOCK: f32 = 84.;
@@ -30,16 +35,19 @@ pub(super) fn scale(px: EVec2) -> f32 {
     // Egui rounds point coordinates. Quantise the source window before
     // rounding the chart boundary or the zoom can alternate on each frame.
     let px = EVec2::new(px.x.round(), px.y.round());
-    let for_chart = ((px.x - (px.y * 0.70).ceil()) / MIN_PANEL).max(px.x / 1500.);
+    let for_chart = ((px.x - (px.y * MIN_CHART_HEIGHT).ceil()) / MIN_PANEL).max(px.x / 1500.);
     (px.y / 720.).min(px.x / 1100.).min(for_chart).max(0.25)
 }
 
 pub(super) fn layout(window: Rect, ppp: f32) -> (Rect, Rect) {
-    // Maximise the square while retaining at least 400 points for controls.
-    // Round once so the shared edge stays on a physical pixel at fractional DPI.
-    let side = (window.height().min(window.width() - MIN_PANEL).max(1.) * ppp).round() / ppp;
-    let origin = Pos2::new(window.right() - side, window.center().y - side / 2.);
-    let map = Rect::from_min_size(origin, EVec2::splat(side));
+    // On narrower windows the deck can give up 32 points to keep the chart
+    // square. Snap the shared edge once, even at fractional display scales.
+    let panel = (window.width() - window.height()).clamp(MIN_PANEL, PANEL_WIDTH);
+    let split = ((window.left() + panel) * ppp).round() / ppp;
+    let width = (window.right() - split).max(1.);
+    let height = width.clamp(window.height() * MIN_CHART_HEIGHT, window.height());
+    let origin = Pos2::new(window.right() - width, window.center().y - height / 2.);
+    let map = Rect::from_min_size(origin, EVec2::new(width, height));
     (
         Rect::from_min_max(window.min, Pos2::new(map.left(), window.bottom())),
         map,
@@ -431,39 +439,43 @@ impl LuminalApp {
         );
         let mut name_box = desc;
         name_box.min.x = badge.x + 18.;
-        let name = p.layout_no_wrap(b.name.clone(), sans(18.), pal().text_hi);
-        caption(p, name_box, 16., &b.name, sans(18.), pal().text_hi);
-        let mut class = desc;
-        class.min.x = name_box.left() + name.size().x + 9.;
-        if class.width() > 18. {
-            caption(
-                p,
-                class,
-                16.,
-                b.display_class.as_deref().unwrap_or("Ship"),
-                sans(13.),
-                pal().text,
-            );
+        let class = b.display_class.as_deref().unwrap_or("Ship");
+        let mut class_box = name_box;
+        class_box.min.x += p
+            .layout_no_wrap(b.name.clone(), sans(18.), pal().text_hi)
+            .size()
+            .x
+            + 9.;
+        // Long fleet names get two lines within the same card. Leave the
+        // heat gauge and the boundaries of the other stations in place.
+        let stacked = class_box.width()
+            < p.layout_no_wrap(class.into(), sans(13.), pal().text)
+                .size()
+                .x;
+        if stacked {
+            caption(p, name_box, 11., &b.name, sans(17.), pal().text_hi);
+            caption(p, name_box, 29., class, sans(12.), pal().text);
+        } else {
+            caption(p, name_box, 16., &b.name, sans(18.), pal().text_hi);
+            caption(p, class_box, 16., class, sans(13.), pal().text);
         }
         let ef = b.emissivity;
         let shaded = b.thermal.heat_fraction() < 0.25
             && b.thrust.length() < 1e-9
             && v.system.stellar_visibility(b.pos, v.time, None) <= 1e-6;
-        let mut info = format!(
-            "{}  ·  {:.0} g  ·  EF {:.2}×",
-            fmt_speed(b.vel.length()),
-            b.thrust.length() / G0,
-            ef.value()
-        );
-        if shaded {
-            info.push_str("  SHADE");
-        }
+        let mut info = format!("{}  ·  {:.0} g", fmt_speed(b.vel.length()), b.thrust.length() / G0);
         if b.damage.damage.lifeless() {
             info = "LIFELESS HULK".into();
         } else if b.damage.damage.state(System::Mind) == Condition::Destroyed {
             info.push_str(&format!("  ·  {} OFFLINE", self.theme.system(System::Mind)));
         }
-        caption(p, desc, 35., info, mono(10.5), pal().text);
+        let shift = if stacked { 8. } else { 0. };
+        let mut speed = desc;
+        if !b.damage.damage.lifeless() {
+            speed.max.x -= 148.;
+            signature::meter(p, desc.right() - 141., top + 35. + shift, ef, shaded);
+        }
+        caption(p, speed, 35. + shift, info, mono(10.5), pal().text);
         let d = &b.damage.damage;
         for (i, (label, fraction, tone)) in [
             ("Hull", Some(d.hull / d.hull_max), FRIEND),
@@ -481,7 +493,7 @@ impl LuminalApp {
         .into_iter()
         .enumerate()
         {
-            let y = top + 54. + i as f32 * 17.;
+            let y = top + 54. + shift + i as f32 * 17.;
             let start = desc.left()
                 + if self.theme == theme::Theme::GrimDark {
                     87.
@@ -579,11 +591,7 @@ impl LuminalApp {
             mono(10.),
             if net > 0. { pal().warm } else { FRIEND },
         );
-        let reach = if ef.direction_active() {
-            fmt_distance(sensors::detection_ranges(ef.value())[3])
-        } else {
-            "Dark".into()
-        };
+        let signature = signature::detail(b, shaded);
         let burn = b.thermal.rated_burn_left().map_or("—".to_owned(), fmt_time);
         let status = if b.thermal.dumping {
             "Radiators open · thrust and lasers offline"
@@ -609,7 +617,7 @@ impl LuminalApp {
         } else {
             format!("\nSun at our back · in glare to {}", glare.join(", "))
         };
-        if hitbox(ui,own,"own",true).on_hover_text(format!("{status}\nHull {:.0}/{:.0} · armour {:.0}/{:.0}\nHeat {} · rated burn left {burn}\nBearing reach {reach}{glare}",d.hull,d.hull_max,d.armour,d.armour_max,fmt_energy(b.thermal.heat_j))).clicked(){self.station=Station::Systems;}
+        if hitbox(ui,own,"own",true).on_hover_text(format!("{signature}\n\n{status}\nHull {:.0}/{:.0} · armour {:.0}/{:.0}\nHeat {} · rated burn left {burn}{glare}",d.hull,d.hull_max,d.armour,d.armour_max,fmt_energy(b.thermal.heat_j))).clicked(){self.station=Station::Systems;}
         rule(p, own);
         let t = inset(target);
         let c = Pos2::new(t.left() + 8., t.center().y - 19.);
@@ -797,10 +805,10 @@ impl LuminalApp {
 
     fn journal(&self, ui: &mut egui::Ui, rescue: bool) {
         sub_header(ui, if rescue { "RESCUE LOG" } else { "COMBAT LOG" }, None);
-        if self.tactical_log.lines.is_empty() {
+        if self.tactical_log.history.is_empty() {
             ui.label("No reports yet.");
         }
-        for line in &self.tactical_log.lines {
+        for line in &self.tactical_log.history {
             ui.horizontal_top(|ui| {
                 ui.label(
                     egui::RichText::new(fmt_time(line.sim))
@@ -1060,11 +1068,18 @@ impl LuminalApp {
         let jump = v.jumps_enabled && b.ship_class.is_some_and(|c| c.has_jump_drive());
         let x = row.right() - if jump { 192. } else { 103. };
         let mut hint_rect = row;
-        hint_rect.max.x = x - 5.;
+        hint_rect.max.x = x - 45.;
         let slot =
             |a, w| Rect::from_min_size(Pos2::new(x + a, row.top()), EVec2::new(w, row.height()));
+        let silent = b.controls.emcon.is_some();
+        let available = b.jump.is_none() && !b.thermal.dumping && !b.damage.damage.lifeless()
+            && b.thermal.heat_fraction() < luminal_core::signature::SILENT_HEAT_LIMIT;
+        let quiet = Icon::Silent.control(ui, slot(-40., 38.), "Silent running", silent,
+            running && (silent || available), "").on_hover_text(signature::silent_help(b));
+        if quiet.hovered() { hint = Some("SILENT RUNNING   [Q]".into()); }
+        if quiet.clicked() { self.command(Command::Emcon { body: b.id, silent: !silent }); }
         let ping=Icon::Ping.control(ui,slot(0.,38.),"Ping",false,running && b.damage.operating_effectiveness(System::Active)>0.,"")
-            .on_hover_text("Ping  [P]\nResolve contacts, reveal cruising LRMs and improve the firing solution when the echo returns.");
+            .on_hover_text(format!("Ping  [P]\nBreak silent running and flare before the echo returns.\nMissile echoes reach {:.0} ls at a sensor rating of 100.", params::MISSILE_PING_LS.value));
         if ping.hovered() {
             hint = Some("PING   [P]".into());
         }

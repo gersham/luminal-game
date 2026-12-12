@@ -3,7 +3,13 @@
 > Banks deliver one volley immediately, then reload independently for 30 game
 > seconds (SRM) or 60 (LRM). Stock scales with ship class. At the nominal
 > range circle even a fresh echo retains only half the supported hit roll.
-> The opponent reassesses at reload. Point defence reaches 6 ls, with one
+> A visible launch produces an amber flash warning and a rising chime.
+> Each round needs a sighting of its own, within 45 ls
+> passively or 150 ls with a standard ping. Markers persist once acquired.
+> When missiles close within 45 ls of your ship, a red warning shows their
+> count and nearest distance. AUTO caps speed at 10× for the first four
+> real seconds of each group. Manual speeds stay as selected.
+> Interceptors reach 30 ls. Point-defence lasers reach 6 ls, with one
 > shot per warship mount every 10 seconds and a nominal 50% chance of
 > stopping an isolated inbound round over a full approach.
 >
@@ -30,7 +36,7 @@ Class waits for direct passive localisation or a usable active return. The stati
 has direction finding only: active and passive sensors are disabled from startup.
 Clicking LRM or SRM directly queues that type; there is no separate Launch step. Ship interceptor
 stock is 30, station stock 20. Interceptors never target interceptors and do not
-launch inside 5 ls. Their outer gate is 0.27 AU and base terminal kill chance 60%.
+launch inside 5 ls. Their outer gate is 30 ls and base terminal kill chance 60%.
 PD lasers fire out to 1 ls but are last-ditch: 50% per shot at 0.006 ls with a
 sixth-power falloff. Warships fire at 2 Hz, transport at 0.5 Hz, station at 1 Hz.
 
@@ -109,8 +115,26 @@ coasting until new light arrives. Collision avoidance and automatic evasion
 can temporarily take control. **Auto Pause** is an optional client setting.
 It reads the same reports as the plot.
 
-Bearing fade is measured from receipt, not emission; hostile ping indications no
-longer replace the chevron of a resolved ship.
+The helm allows small cross-track errors and eases through unevenly spaced
+waypoints. It still brakes precisely at fixed destinations and rescue stops.
+Only the map symbol eases on the display clock. Movement uses simulation time.
+
+### Signature and contact memory
+
+The ship card shows Dark, Dim, Bright, Flare or Blazing. Pings flare on
+transmission, so a listener can see the sender before the echo gets back.
+Actual launches add 0.32 base signature per round, halving every 90 seconds.
+Each round contributes independently. Queued orders add nothing.
+
+Silent running (**Q**) suspends automatic pings, screens and ECM, holds fire
+and starts a coast. New courses are limited to 5 g. Heat builds up until
+85% triggers an automatic release and a visible flare. Earlier launch
+residue keeps fading through silence.
+
+A positive report starts the same clock for both sides. After 20 game seconds
+the live report gives way to a stationary last-known mark with increasing
+uncertainty. The helm and AI lose the track. At 60 seconds the mark vanishes.
+The contact keeps its number if spotted again.
 
 ## Range balance principle
 
@@ -216,9 +240,9 @@ Map designators are **Tn** before classification and **FFn/BBn/CVn** for resolve
 
 Reconnaissance probe stock is three per military ship: the frigate and raider each start with three. The transport and station have none, regardless of their defensive weapon fit. Deployed probes carry no probes themselves.
 
-Point-defence missiles are a separate automatic magazine: 30 on each ship, including the transport, and 10 on the station. Current design: 1 launch/s, 0.3 AU outer launch gate, 3,000g acceleration, 180 seconds of full-thrust fuel and about 2.4 hours of boost-and-coast endurance. Their higher acceleration and fuel budget give terminal corrections an advantage over offensive missiles. Local sensor samples establish a velocity solution, then each launcher solves for a reachable intercept. Allied commitments deconflict after their reports arrive at light speed. These magazines do not consume offensive missile stock.
-
-An interceptor must physically reach a provisional 100 km terminal envelope before a hit roll. The revised probability is `0.75 / (1 + (relative_speed/(0.25c))^4)`, with zero probability and no launch at encounter speeds of 0.5c or above. This supersedes the old 0.1c veto, which prevented interception of long-range offensive salvos. Interceptors use local light-delayed sensing, expend delta-v on manoeuvres, share observations at light speed and retire after a miss or endurance expiry. Half their propulsion is reserved after the initial departure burn. Cruise guidance uses one-second observations and a quadratic velocity fit; the final ten seconds use fine guidance. Correction authority is fuel-budgeted so distant noisy fits cannot consume the entire terminal reserve. These remain provisional balance values.
+Interceptors have a separate magazine. Their current range is in the
+[playable rules](README.md#missile-model). Older calibration runs below
+record the rules in effect when those runs were made.
 
 ### Sustained frigate combat calibration
 

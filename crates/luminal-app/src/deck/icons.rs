@@ -19,6 +19,7 @@ pub(crate) enum Icon {
     Close,
     Coast,
     Stop,
+    Silent,
     Ping,
     Decoy,
     Jump,
@@ -151,6 +152,17 @@ impl Icon {
                     stroke,
                     StrokeKind::Middle,
                 );
+            }
+            Silent => {
+                // A closed eye, with the same line weight as the ping arcs.
+                arc(0., -5., 10., 25., 155.);
+                for a in [48_f32, 90., 132.] {
+                    let dir = EVec2::angled(a.to_radians()) * scale;
+                    p.line_segment([v(0., -5.) + dir * 10., v(0., -5.) + dir * 14.], stroke);
+                }
+                if active {
+                    path(&[(-5., -5.), (5., -5.)]);
+                }
             }
             Ping => {
                 dot(0., 0., 2.);

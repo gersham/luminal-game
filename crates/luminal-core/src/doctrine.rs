@@ -170,7 +170,7 @@ fn station_detour(ship:&BodyView,site:&crate::world::SensorSite,destination:crat
 }
 
 /// Burn toward a point, and coast only when a timed run is already on a vector that arrives.
-fn press_course(out:&mut Vec<Command>,decoys:bool,b:&BodyView,point:crate::kinematics::Vec2,running:bool,time_left:Option<f64>,class:ShipClass) {
+fn press_course(out:&mut Vec<Command>,hide_on_coast:bool,b:&BodyView,point:crate::kinematics::Vec2,running:bool,time_left:Option<f64>,class:ShipClass) {
     let toward=point-b.pos;
     let distance=toward.length();
     let direction=if distance>1.0 {toward.normalized()} else {crate::kinematics::Vec2::new(1.0,0.0)};
@@ -184,10 +184,14 @@ fn press_course(out:&mut Vec<Command>,decoys:bool,b:&BodyView,point:crate::kinem
     if coast {
         if b.autopilot.is_some() || b.thrust.length()>1e-6 {
             // Going dark is the moment for a decoy: it carries the burn on, and the hunter's track with it.
-            if decoys && b.decoys>0 && b.thrust.length()>1e-6 {out.push(Command::DeployDecoy {body:b.id});}
+            if hide_on_coast && b.decoys>0 && b.thrust.length()>1e-6 {out.push(Command::DeployDecoy {body:b.id});}
             out.push(Command::Coast {body:b.id});
+            if hide_on_coast && !b.thermal.dumping && b.thermal.heat_fraction() < 0.5 {
+                out.push(Command::Emcon { body: b.id, silent: true });
+            }
         }
     } else if running {
+        if b.controls.emcon.is_some() { out.push(Command::Emcon { body: b.id, silent: false }); }
         let thrust=direction*class.max_g()*G0;
         let burning=b.autopilot.is_none() && (b.thrust-thrust).length()<thrust.length()*0.05;
         if !burning {out.push(Command::SetThrust {body:b.id,thrust});}
@@ -214,6 +218,7 @@ fn cruise_g(thermal:&crate::thermal::Thermal,class:ShipClass)->f64 {
 /// Past 70% heat, hold cruise and keep the radiators shut while something is still in reach.
 /// Dump only in a clear picture. A sensor-site detour never opens the radiators, and its 20 g limit is left alone.
 fn push_heat(out:&mut Vec<Command>,b:&BodyView,view:&View,detouring:bool) {
+    if b.controls.emcon.is_some() { return; }
     let fraction=b.thermal.heat_fraction();
     let class=b.ship_class.unwrap_or(ShipClass::Frigate);
     let cruise=cruise_g(&b.thermal,class);
@@ -381,6 +386,8 @@ impl Doctrine {
                 }
                 push_heat(&mut out,b,view,false);
                 continue;
+            } else if running && b.controls.emcon.is_some() {
+                out.push(Command::Emcon { body:b.id, silent:false });
             } else if hunting && range>EVADE_CATCH {
                 // The region is won at its edge. Wait on the quarry's line, outside that edge.
                 // Shots along the coast die in point defence, and the magazine is empty when the quarry arrives.
@@ -583,6 +590,7 @@ mod tests {
         let decoy=orders.iter().position(|c|matches!(c,Command::DeployDecoy {..})).expect("a decoy is released");
         let coast=orders.iter().position(|c|matches!(c,Command::Coast {..})).unwrap();
         assert!(decoy<coast,"the decoy leaves while the drive is still lit");
+        assert!(orders[coast + 1..].iter().any(|c|matches!(c, Command::Emcon { silent: true, .. })));
         assert!(!Doctrine::legacy().orders(&view).iter().any(|c|matches!(c,Command::DeployDecoy {..})));
         let quarry=view.bodies.iter_mut().find(|b|b.controllable).unwrap();
         quarry.decoys=0;

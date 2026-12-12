@@ -6,14 +6,16 @@ use std::{collections::{BTreeMap,BTreeSet},io::Cursor,time::Instant};
 
 /// Ordered by urgency: when several fall in one frame the later ones are played first.
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug)]
-pub enum Cue {Click,Ping,PointDefence,Launch,Beam,JumpSpool,Jump,Spinal,Impact,Explosion,Contact,Alert,Depart,Transfer,Victory,Defeat}
-const ASSETS:[(Cue,&[u8]);16]=[
+pub enum Cue {Click,Ping,PointDefence,Launch,Beam,JumpSpool,Jump,Spinal,Impact,Explosion,ContactLost,Contact,LaunchFlash,Alert,Depart,Transfer,Victory,Defeat}
+const ASSETS:[(Cue,&[u8]);18]=[
     (Cue::Depart,include_bytes!("../../../assets/audio/depart.wav")),
     (Cue::Transfer,include_bytes!("../../../assets/audio/transfer.wav")),
     (Cue::Victory,include_bytes!("../../../assets/audio/victory.wav")),
     (Cue::Defeat,include_bytes!("../../../assets/audio/defeat.wav")),
     (Cue::Click,include_bytes!("../../../assets/audio/click.wav")),
     (Cue::Contact,include_bytes!("../../../assets/audio/contact.wav")),
+    (Cue::LaunchFlash,include_bytes!("../../../assets/audio/launch-flash.wav")),
+    (Cue::ContactLost,include_bytes!("../../../assets/audio/contact-lost.wav")),
     (Cue::Ping,include_bytes!("../../../assets/audio/ping.wav")),
     (Cue::PointDefence,include_bytes!("../../../assets/audio/pd.wav")),
     (Cue::Launch,include_bytes!("../../../assets/audio/launch.wav")),
@@ -26,7 +28,7 @@ const ASSETS:[(Cue,&[u8]);16]=[
     (Cue::Alert,include_bytes!("../../../assets/audio/alert.wav")),
 ];
 const DRIVE:&[u8]=include_bytes!("../../../assets/audio/drive.wav");
-fn cooldown(cue:Cue)->f64 {match cue {Cue::Click=>0.08,Cue::PointDefence=>0.3,Cue::Beam=>0.5,Cue::Alert=>4.0,Cue::Contact|Cue::Ping=>2.0,Cue::JumpSpool=>3.0,_=>0.7}}
+fn cooldown(cue:Cue)->f64 {match cue {Cue::Click=>0.08,Cue::PointDefence=>0.3,Cue::Beam=>0.5,Cue::Alert=>4.0,Cue::LaunchFlash=>3.0,Cue::Contact|Cue::Ping|Cue::ContactLost=>2.0,Cue::JumpSpool=>3.0,_=>0.7}}
 /// Level of each cue against the effects slider. Routine and frequent sounds sit under rare ones.
 fn gain(cue:Cue)->f32 {match cue {Cue::Click=>0.5,Cue::PointDefence=>0.4,Cue::Beam=>0.45,Cue::Ping=>0.7,Cue::JumpSpool=>0.7,
     Cue::Jump=>0.9,_=>1.0}}
@@ -37,7 +39,7 @@ const PAN_LIMIT:f32=0.7;
 /// Bound concurrent effects even when an entire fleet reports at once.
 const VOICES:usize=6;
 /// Signals are never held back, and never hold back the sound they announce.
-fn signal(cue:Cue)->bool {matches!(cue,Cue::Contact|Cue::Alert|Cue::Depart|Cue::Transfer|Cue::Victory|Cue::Defeat)}
+fn signal(cue:Cue)->bool {matches!(cue,Cue::Contact|Cue::ContactLost|Cue::LaunchFlash|Cue::Alert|Cue::Depart|Cue::Transfer|Cue::Victory|Cue::Defeat)}
 /// Routine sounds leave a gap after one another, so a busy frame is one sound and not a smear.
 pub(super) fn crowded(cue:Cue,since_routine_s:Option<f64>)->bool {!signal(cue) && since_routine_s.is_some_and(|gap|gap<0.075)}
 /// Left and right gains for a place between -1 and 1. The centre is unity on both sides.
@@ -82,7 +84,7 @@ pub struct Audio {
     initialized:bool, combat:BTreeSet<CombatLogKey>, jumps:BTreeSet<CombatLogKey>, bodies:BTreeSet<BodyId>,
     contacts:BTreeMap<ContactId,DetectionLevel>, contact_seen:BTreeMap<ContactId,Instant>,
     contact_latch:Option<Instant>, pings:BTreeSet<(u64,u64,u64)>, last_fresh_ping:Option<Instant>,
-    resolved_announced:BTreeSet<ContactId>, ship_contacts:usize,
+    resolved_announced:BTreeSet<ContactId>, ship_contacts:BTreeSet<ContactId>,
 }
 #[cfg(test)]
 impl Default for Audio {
@@ -110,7 +112,7 @@ impl Audio {
         Self {stream:None,samples:BTreeMap::new(),voices:Vec::new(),played:BTreeMap::new(),last:None,volume:0.35,music_volume:0.25,muted:false,music:None,
             drive:None,drive_level:0.0,noise:0x9e37_79b9_7f4a_7c15,last_action:None,
             initialized:false,combat:BTreeSet::new(),jumps:BTreeSet::new(),bodies:BTreeSet::new(),contacts:BTreeMap::new(),contact_seen:BTreeMap::new(),
-            contact_latch:None,pings:BTreeSet::new(),last_fresh_ping:None,resolved_announced:BTreeSet::new(),ship_contacts:0}
+            contact_latch:None,pings:BTreeSet::new(),last_fresh_ping:None,resolved_announced:BTreeSet::new(),ship_contacts:BTreeSet::new()}
     }
     pub fn menu(&mut self) {
         if let Some(music)=&self.music {music.menu();}
@@ -212,22 +214,28 @@ impl Audio {
             .map_or(0.0,|b|(b.thrust.length()/luminal_core::units::G0/b.ship_class.map_or(120.0,|c|c.max_g())) as f32);
         self.drive_follow(thrust,dt);
         let now=Instant::now();
-        let known=self.ship_contacts;
+        let known=self.ship_contacts.len();
         self.contact_seen.retain(|_,seen|now.duration_since(*seen).as_secs_f64()<CONTACT_MEMORY_S);
-        let mut tracks=0usize;
+        let mut tracks = BTreeSet::new();
         for c in &view.contacts {
             if c.resolved_missile {
-                if !self.contact_known(c.id) {cues.entry(Cue::Alert).or_insert(0.0);}
+                // The incoming banner sounds once per closing group.
                 self.contact_seen.insert(c.id,now);
                 continue;
             }
-            tracks+=1;
-            let fresh=self.contact_cue(c.id,c.detection) && contact_tone(known,quiet);
+            tracks.insert(c.id);
+            let returned = !self.ship_contacts.contains(&c.id) && (self.contact_known(c.id) || self.resolved_announced.contains(&c.id));
+            let fresh=(self.contact_cue(c.id,c.detection) || returned) && contact_tone(known,quiet);
             if fresh && self.initialized && !self.contact_latched_now(now) {
                 cues.entry(Cue::Contact).or_insert(0.0);
                 self.contact_latch=Some(now);
             }
             self.contact_seen.insert(c.id,now);
+        }
+        if self.initialized && contact_tone(known, quiet) && !cues.contains_key(&Cue::Contact)
+            && self.ship_contacts.difference(&tracks).any(|id| !view.contacts.iter().any(|c| c.id == *id))
+        {
+            cues.insert(Cue::ContactLost, 0.);
         }
         self.ship_contacts=tracks;
         self.contacts=view.contacts.iter().map(|c|(c.id,c.detection)).collect();

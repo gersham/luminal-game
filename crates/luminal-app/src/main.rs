@@ -20,6 +20,7 @@ mod service_record;
 mod advice;
 mod lifeline;
 mod bridge;
+mod warning;
 mod deck;
 mod course;
 mod helm;
@@ -60,6 +61,8 @@ type CombatLogKey=(u64,u64,u8,Option<u32>,Option<u32>);
 #[derive(Default)]
 struct TacticalLog {
     lines:VecDeque<LogLine>, contacts:BTreeSet<ContactId>,
+    history: VecDeque<LogLine>,
+    live: BTreeSet<ContactId>,
     combat:BTreeSet<CombatLogKey>, raider_at:f64,
     /// Event reports already written to the log.
     notices:usize,
@@ -76,6 +79,12 @@ impl TacticalLog {
             self.lines.push_front(LogLine {key,text,color,at:self.now,sim,count:old.count+1});
         } else {self.lines.push_front(LogLine {key,text,color,at:self.now,sim,count:1});}
         self.lines.truncate(8);
+        let latest = &self.lines[0];
+        if latest.count > 1 && let Some(i) = self.history.iter().position(|l| l.key == latest.key) {
+            self.history.remove(i);
+        }
+        self.history.push_front(latest.clone());
+        self.history.truncate(128);
     }
     fn note_contacts(&mut self,new:&[&ContactView],sim:f64) {
         if new.is_empty() {return;}
@@ -92,6 +101,21 @@ impl TacticalLog {
     fn observe(&mut self,view:&View,selected:Option<BodyId>,now:f64,quiet:bool) {
         self.now=now;
         self.lines.retain(|l|Self::opacity(now-l.at)>0.0);
+        let current: BTreeSet<_> = view.contacts.iter().filter(|c| !c.resolved_missile).map(|c| c.id).collect();
+        if !quiet {
+            let lost: Vec<_> = self.live.difference(&current).copied().collect();
+            let back: Vec<_> = current.difference(&self.live).filter(|id| self.contacts.contains(id)).copied().collect();
+            for (ids, key, label, color) in [
+                (lost, "lost", "SIGNAL LOST", pal().warm),
+                (back, "back", "CONTACT RESTORED", pal().accent),
+            ] {
+                if let Some(first) = ids.first() {
+                    let who = if ids.len() == 1 { first.to_string() } else { format!("{} TRACKS", ids.len()) };
+                    self.push(key.into(), format!("{who} · {label}"), color, view.time);
+                }
+            }
+        }
+        self.live = current;
         let new:Vec<_>=view.contacts.iter().filter(|c|self.contacts.insert(c.id) && !c.resolved_missile).collect();
         if !quiet {self.note_contacts(&new,view.time);}
         // Scan the received picture only: no truth events or unreceived damage.
@@ -644,7 +668,6 @@ mod tests {
         app.inspected=None;
         app.opening_fit=false;
         app.bearing_display.insert((ContactId(99),BodyId(99)),(1.0,1.0));
-        app.held_bearings.push(HeldBearing {id:ContactId(99),bearing:0.0,sigma:0.01,reach:1.0,origin:Vec2::ZERO,label:"T99".into(),seen_at:1.0});
         app.held_pings.push(HeldOwnPing {origin:Vec2::ZERO,t_emit:1.0,useful_range:1.0,seen_at:1.0});
         app.held_hostile.push(HeldHostile {sighting:PingSighting {contact:ContactId(99),emitted_at:0.0,received_at:0.0,pos:None,vel:Vec2::ZERO,initial_radius:1.0,observer:Vec2::ZERO,bearing:0.0},seen_at:1.0});
         app.restart_scenario();
@@ -655,7 +678,7 @@ mod tests {
         assert!(app.auto_speed);
         assert!(!view.paused);
         assert!(app.fit_pending && app.opening_fit && app.bearing_display.is_empty());
-        assert!(app.held_bearings.is_empty() && app.held_pings.is_empty() && app.held_hostile.is_empty());
+        assert!(app.held_pings.is_empty() && app.held_hostile.is_empty());
         assert!(app.tactical_log.lines.is_empty());
         for id in [BodyId(1), BodyId(2)] {
             let truth = app.session.view(Role::Spectator);
@@ -793,29 +816,13 @@ mod tests {
     }
 
     #[test]
-    fn bearing_fan_stays_up_on_the_wall_clock() {
-        assert_eq!(indicator_opacity(0.0),1.0);
-        assert_eq!(indicator_opacity(INDICATOR_HOLD_S),1.0);
-        assert!((indicator_opacity(INDICATOR_HOLD_S+0.5*INDICATOR_FADE_S)-0.5).abs()<1e-4);
-        assert_eq!(indicator_opacity(INDICATOR_HOLD_S+INDICATOR_FADE_S+0.01),0.0);
-        let mut app=LuminalApp::new();
-        let mut view=app.session.view(Role::Faction(ESCORT));
-        view.contacts[0].bearings[0].received_at=-10_000.0;
-        assert_eq!(bearing_opacity(&view.contacts[0].bearings[0],1.0e6),1.0);
-        assert!(best_command_bearing(&view,&view.contacts[0]).is_some(),"a listed bearing does not expire on the simulation clock");
-        let id=view.contacts[0].id;
-        app.remember_indicators(&view,5.0);
-        assert!(app.held_bearings.iter().any(|h| h.id==id));
-        let mut gone=view.clone();
-        gone.contacts.clear();
-        app.remember_indicators(&gone,5.0+INDICATOR_HOLD_S);
-        assert!(app.held_bearings.iter().any(|h| h.id==id),"the fan remains for the hold after the contact leaves");
-        app.remember_indicators(&gone,5.0+INDICATOR_HOLD_S+INDICATOR_FADE_S+0.01);
-        assert!(app.held_bearings.iter().all(|h| h.id!=id));
-        app.remember_indicators(&view,1.0);
-        view.contacts[0].track=Some(test_track());
-        app.remember_indicators(&view,1.0);
-        assert!(app.held_bearings.iter().all(|h| h.id!=id),"a ranged track replaces the bearing fan");
+    fn bearing_fades_from_receipt_and_last_mark_expires_in_simulation_time() {
+        let app = LuminalApp::new();
+        let view = app.session.view(Role::Faction(ESCORT));
+        let b = &view.contacts[0].bearings[0];
+        assert_eq!(bearing_opacity(b, b.received_at), 1.);
+        assert!(bearing_opacity(b, b.received_at + 10.) > bearing_opacity(b, b.received_at + 20.));
+        assert_eq!(sighting_opacity(60.), 0.);
     }
 
     #[test]
@@ -1041,13 +1048,25 @@ mod tests {
             if let Some(role)=role {app.role=role;}
             let ctx=egui::Context::default();
             let mut time=0.0;
+            // Match a fixed 1920×1080 framebuffer. Supplying the pixel dimensions
+            // as points every pass compounds the deck zoom and overflows the atlas.
+            let pixels=EVec2::new(1920.,1080.);
+            let scale=deck::scale(pixels);
+            let mut input=egui::RawInput {
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,pixels/scale)),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
             let mut run=|app:&mut LuminalApp,n:usize| {
                 let started=std::time::Instant::now();
                 let mut vertices=0usize;
                 let mut delay=std::time::Duration::ZERO;
                 for _ in 0..n {
                     time+=1.0/60.0;
-                    let output=ctx.run_ui(egui::RawInput {time:Some(time),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,EVec2::new(1920.0,1080.0))),..Default::default()},|ui|app.frame(ui));
+                    input.time=Some(time);
+                    let mut output=ctx.run_ui(input.clone(),|ui|app.frame(ui));
+                    // The benchmark tessellates frames without a GPU texture uploader.
+                    output.textures_delta.clear();
                     // What the frame asks of the display: the delay until the next one.
                     delay=output.viewport_output.values().map(|v|v.repaint_delay).min().unwrap_or_default();
                     let meshes=ctx.tessellate(output.shapes,output.pixels_per_point);
@@ -1464,6 +1483,7 @@ struct LuminalApp {
     show_advice: bool,
     station: deck::Station,
     watch: bridge::Watch,
+    warning: warning::Warning,
     map_size: EVec2,
     opening_fit: bool,
     selected: Option<Selection>,
@@ -1478,12 +1498,11 @@ struct LuminalApp {
     /// Displayed bearing per (contact, sensor): a running average of the noisy
     /// measurements, and the emission time of the last one folded in.
     bearing_display: BTreeMap<(ContactId, BodyId), (f64, f64)>,
-    /// Bearing fans kept after the contact leaves the picture, so a person can still see them.
-    held_bearings: Vec<HeldBearing>,
     /// Own ping rings, timed from the first wall-clock sight.
     held_pings: Vec<HeldOwnPing>,
     /// Hostile ping marks, timed from the first sight of that pulse.
     held_hostile: Vec<HeldHostile>,
+    /// Display interpolation only. Steering always starts from the actual heading.
     ship_headings: BTreeMap<BodyId, Vec2>,
     selection_pending:bool,
     chosen_class:luminal_core::world::ShipClass,
@@ -1531,12 +1550,11 @@ impl LuminalApp {
         let rated_g=ship.ship_class.map_or(params::SHIP_MAX_ACCEL_G.value,|class|class.max_g());
         let entering=self.manual_flight.is_none_or(|m|m.body!=ship.id) || ship.autopilot.is_some();
         if entering {
-            let direction=self.ship_headings.get(&ship.id).copied().unwrap_or_else(||if ship.thrust.length()>0.0 {ship.thrust.normalized()} else if ship.vel.length()>0.0 {ship.vel.normalized()} else {Vec2::new(0.0,1.0)});
+            let direction=ship.heading;
             let thrust=if ship.autopilot.is_some() {ship.thrust.length()} else {ship.commanded.length()};
             self.manual_flight=Some(ManualFlight {body:ship.id,angle:direction.y.atan2(direction.x),throttle:(thrust/(rated_g*G0)).clamp(0.0,1.0)});
         }
         let manual=self.manual_flight.as_mut().unwrap();manual.adjust(held,pressed,dt);
-        self.ship_headings.insert(ship.id,manual.direction());
         self.manual_send_elapsed+=dt;
         if entering || pressed.iter().any(|v|*v) || released || self.manual_send_elapsed>=0.1 {
             let command=Command::SetThrust {body:ship.id,thrust:manual.direction()*(manual.throttle*rated_g*G0)};
@@ -1709,7 +1727,11 @@ impl LuminalApp {
                 let (icon,key)=if p==Payload::Nuclear {(Icon::Long,"L")}else{(Icon::Short,"S")};
                 let reloading=reload>0. || queued>0;
                 let text=format!("{} {}  [{key}]",if reloading {"Queue"}else{"Launch"},p.name());
-                let help=format!("{text}\n{detail}\nOne volley every {:.0} s. Chance is before point defence and ECM. A fresh ping helps. Chance drops near maximum range.",p.launch_interval());
+                let mut help=format!("{text}\n{detail}\nOne volley every {:.0} s. Chance is before point defence and ECM. A fresh ping helps. Chance drops near maximum range.",p.launch_interval());
+                if volley>0 {
+                    use luminal_core::signature::{LAUNCH_EF, RESIDUE_HALF_LIFE_S};
+                    help.push_str(&format!("\nOn launch  +{:.2} base signature · halves every {RESIDUE_HALF_LIFE_S:.0}s",volley as f64*LAUNCH_EF));
+                }
                 ui.interact(Rect::from_min_max(r.min,Pos2::new(button.left(),r.bottom())),ui.id().with(("flight",row)),Sense::hover()).on_hover_text(&help);
                 if icon.control(ui,button,&text,reloading,ready && view.outcome.is_none(),&format!("×{volley}")).on_hover_text(help).clicked() && let Some(c)=target {
                     self.command(Command::Launch {body:b.id,target:c.id,payload:p});
@@ -1769,7 +1791,7 @@ impl LuminalApp {
             let pd_status=if b.jump.is_some() {"OFF: JUMP"} else if b.thermal.dumping {"OFF: DUMP"} else if b.damage.operating_effectiveness(System::PdLaser)<=0.0 {"DISABLED"}
                 else if b.thermal.heat_j+params::PD_WASTE_HEAT_J>params::BEAM_HEAT_LIMIT_J.value*b.thermal.capacity_scale {"OFF: HEAT"} else {"AUTO"};
             ui.label(egui::RichText::new(format!("PD {pd_status}  ·  {} INT",b.interceptor_battery.map_or(0,|x|x.rounds))).monospace().size(10.5).color(if pd_status=="AUTO" {pal().text_muted} else {pal().warm}))
-                .on_hover_text(format!("{} laser mounts · {:.0} ls range. Interceptors remain independent of laser heat limits.",b.point_defence.map_or(0,|pd|pd.lasers),params::PD_LASER_MAX_RANGE_LS.value));
+                .on_hover_text(format!("{} laser mounts · {:.0} ls range\nInterceptors · {:.0} ls range · independent of laser heat limits\nA launch flare can be visible before the incoming rounds.",b.point_defence.map_or(0,|pd|pd.lasers),params::PD_LASER_MAX_RANGE_LS.value,params::INTERCEPTOR_RANGE_LS.value));
             if b.ship_class==Some(luminal_core::world::ShipClass::Battleship) {
                 let left=(b.spinal_ready_at-view.time).max(0.0);
                 ui.label(egui::RichText::new(if b.jump.is_some() {format!("{} OFF: JUMP",self.theme.spinal())} else if left>0.0 {format!("{} {left:.0}s",self.theme.spinal())} else {format!("{} READY",self.theme.spinal())}).monospace().size(9.0).color(pal().warm)).on_hover_text("Forward mount: requires target alignment within 2°; shares heat and power with beams.");
@@ -1865,6 +1887,7 @@ impl LuminalApp {
             show_advice: true,
             station: deck::Station::Overview,
             watch: Default::default(),
+            warning: Default::default(),
             map_size: EVec2::ZERO,
             opening_fit: true,
             selected: player.map(Selection::Body),
@@ -1878,7 +1901,6 @@ impl LuminalApp {
             dev: DevHooks { screenshot: std::env::var_os("LUMINAL_SCREENSHOT").map(Into::into), frames: 0, staged: None, scale: None,
                 rate: std::env::var("LUMINAL_FRAME_RATE").ok().and_then(|v|v.parse().ok()).map(|frames|(frames,None)) },
             bearing_display: BTreeMap::new(),
-            held_bearings: Vec::new(),
             held_pings: Vec::new(),
             held_hostile: Vec::new(),
             ship_headings: BTreeMap::new(),
@@ -1963,6 +1985,7 @@ impl LuminalApp {
                     ("orbit", _) => num(2).map(|c| Command::Orbit { body, celestial: c as usize }),
                     ("beam", _) => num(2).map(|c| Command::FireBeam { body, target: ContactId(c) }),
                     ("ping", _) => Some(Command::Ping { body }),
+                    ("silent", _) => Some(Command::Emcon {body, silent:true}),
                     ("dump", _) => Some(Command::SetHeatDump {body,enabled:true}),
                     ("launch", _) => num(2).zip(f.get(3)).map(|(c, p)| Command::Launch {
                         body,
@@ -2128,6 +2151,7 @@ impl LuminalApp {
             Command::Evade {..}=>Some(("helm","EVADE ORDERED".into())),
             Command::AllStop {..}=>Some(("helm","ALL STOP ORDERED".into())),
             Command::Coast {..}=>Some(("helm","COASTING".into())),
+            Command::Emcon {silent,..}=>Some(("silent", if *silent {"SILENT RUNNING · COASTING".into()} else {"SILENT RUNNING OFF".into()})),
             Command::Fleet {order,..}=>Some(("fleet",match order {FleetOrder::Screen=>"FLEET · SCREEN",FleetOrder::Close=>"FLEET · CLOSE",FleetOrder::WeaponsFree=>"FLEET · WEAPONS FREE",FleetOrder::WeaponsHold=>"FLEET · WEAPONS HOLD",FleetOrder::Engage(_)=>"FLEET · ENGAGE",FleetOrder::Silent=>"FLEET · EMISSION SILENCE"}.into())),
             Command::Withdraw {..}=>Some(("helm","WITHDRAW ORDERED".into())),
             Command::SetScreen {up,..}=>Some(("screen",format!("{} {}",self.theme.screens(),if *up {"RAISING"} else {"LOWERING"}))),
@@ -2138,7 +2162,8 @@ impl LuminalApp {
                 2.0*sensors::ping_range(sensors::REFERENCE_EF)*b.ship_class.map_or(1.0,|c|c.sensor_rating()/100.0)*b.damage.operating_effectiveness(System::Active)/LIGHT_SECOND)
         } else {None};
         let navigation=matches!(cmd,Command::Intercept{..}|Command::Flyby{..}|Command::CombatRange{..}
-            |Command::Alongside{..}|Command::MoveTo{..}|Command::AppendWaypoint{..}|Command::Orbit{..}|Command::Coast{..}|Command::AllStop{..});
+            |Command::Alongside{..}|Command::MoveTo{..}|Command::AppendWaypoint{..}|Command::Orbit{..}|Command::Coast{..}|Command::AllStop{..}
+            |Command::Emcon{silent:true,..});
         self.last_message = match self.session.command(self.role, cmd) {
             Ok(()) => {
                 if navigation {self.manual_flight=None;}
@@ -2387,8 +2412,19 @@ fn target_system_report(c:&ContactView,view:&View)->Option<Report> {
         e.contact==Some(c.id) && matches!(e.kind,CombatKind::BeamPulse|CombatKind::SpinalPulse) && e.emitted_at>report.observed_at) {return None;}
     Some(report)
 }
-/// A bearing the simulation still lists stays fully visible. Wall time, not game time, fades a mark that has already left.
-fn bearing_opacity(_b:&BearingView,_now:f64)->f32 {1.0}
+fn sighting_opacity(age: f64) -> f32 {
+    let live = params::TRACK_STALE_S.value;
+    let lost = params::TRACK_LOST_S.value;
+    if age <= live {
+        (1. - 0.45 * (age / live).clamp(0., 1.).powi(3)) as f32
+    } else {
+        (0.55 * ((lost - age) / (lost - live)).clamp(0., 1.)) as f32
+    }
+}
+
+fn bearing_opacity(b: &BearingView, now: f64) -> f32 {
+    sighting_opacity(now - b.received_at)
+}
 
 fn indicator_opacity(wall_age:f64)->f32 {
     if wall_age<=INDICATOR_HOLD_S {1.0}
@@ -2414,6 +2450,7 @@ fn with_escape_remaining(label:String,view:&View)->String {
 }
 
 fn displayed_ping_opacity(ping:&PingSighting,sim_now:f64,fade:&PingFade)->f32 {
+    if ping.opacity(sim_now) <= 0. { return 0.; }
     let wall=fade.seen.get(&ping.contact).map(|seen| indicator_opacity(fade.wall_now-*seen)).unwrap_or(0.0);
     ping.opacity(sim_now).max(wall)
 }
@@ -2488,6 +2525,11 @@ impl LuminalApp {
             if f {
                 self.fit_pending = true;
             }
+            if ui.input(|i| i.key_pressed(egui::Key::Q))
+                && let Some(b) = self.session.view(self.role).bodies.iter().find(|b| b.controllable && b.kind == BodyKind::Ship)
+            {
+                self.command(Command::Emcon { body: b.id, silent: b.controls.emcon.is_none() });
+            }
             if ui.input(|i|i.key_pressed(egui::Key::N)) {self.next_event();}
             if self.chosen_scenario==Scenario::Lifeline {
                 for (i,key) in [egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num4].into_iter().enumerate() {
@@ -2546,6 +2588,7 @@ impl LuminalApp {
         };
 
         self.update_tactical_log(&view,ui.input(|i|i.time));
+        self.warn_of_missiles(&mut view,dt.min(0.1));
         self.jump_effects.observe(&view,ui.input(|i|i.time));
         self.weapon_effects.observe(&view,self.own_faction(),ui.input(|i|i.time));
         // Sounds lean toward where their light arrived on the plot.
@@ -2579,7 +2622,7 @@ impl LuminalApp {
         let elapsed=std::mem::take(&mut self.auto_speed_elapsed);
         let view=self.session.view(self.role);
         if view.paused {return;}
-        let target=desired_auto_warp(&view);
+        let target=desired_auto_warp(&view).min(self.warning.warp_limit());
         let next=smooth_warp(view.warp,target,elapsed);
         let next=if (next-target).abs()<0.01 {target} else {next};
         if (next-view.warp).abs()>0.001 {
@@ -2915,8 +2958,7 @@ impl LuminalApp {
                 ("INTERCEPTORS", rounds.to_string(), if rounds > 0 { pal().text_hi } else { SYS_DESTROYED }),
                 ("LAUNCHED", battery.map_or("—".into(), |battery| battery.launched.to_string()), pal().text),
                 ("LASER", format!("{} ls", params::PD_LASER_MAX_RANGE_LS.value), pal().text),
-            ]).on_hover_text("Grey ring: the larger weapon envelope. Interceptors: 60% at low relative speed, reduced at high closure; \
-                actual reach depends on motion. When empty, shows the laser range.");
+            ]).on_hover_text(format!("Interceptors · up to {:.0} ls. Actual reach depends on motion.",params::INTERCEPTOR_RANGE_LS.value));
             if rounds == 0 { status_line(ui, "INTERCEPTORS EMPTY  ·  LASER ONLY", SYS_DAMAGED); }
             else if let Some(battery) = battery { status_line(ui, &battery.status.to_uppercase(), pal().text); }
         });
@@ -2942,7 +2984,7 @@ impl LuminalApp {
             if b.controllable {
                 let interceptors=b.interceptor_battery.is_some_and(|battery|battery.rounds>0) && b.damage.operating_effectiveness(luminal_core::damage::System::PdMissiles)>0.0;
                 let radius=luminal_core::world::point_defence::defence_ring_radius(pd.rate_hz>0.0,interceptors);
-                ui.weak(format!("Grey circle: {} · {}",fmt_distance(radius),
+                ui.weak(format!("Coverage  {} · {}",fmt_distance(radius),
                     if interceptors {"interceptor envelope"} else {"laser range"}))
                     .on_hover_text("Best available weapon envelope. Interceptor odds start at 60% and degrade with encounter speed; reach depends on target motion.");
             }
@@ -3054,7 +3096,7 @@ impl LuminalApp {
                 } else if b.point_defence.is_some() { "Point defence only".into() } else { "Unarmed".into() });
             }
             ui.weak(format!("Sensors: passive {} · active {} · direction finding {}",if b.sensors.passive {"fitted"} else {"absent"},if b.sensors.active {"fitted"} else {"absent"},if b.sensors.direction_finding {"fitted"} else {"absent"}));
-            if ui.add_enabled(b.sensors.active,egui::Button::new("Ping")).on_hover_text("Send one active pulse. White ring shows round-trip detection range, fading at 5 AU (reduced by sensor damage). The pulse exposes you at 10× passive/direction-finding range after light travel time.").clicked() {
+            if ui.add_enabled(b.sensors.active,egui::Button::new("Ping")).on_hover_text("Ping exposes your ship before the echo returns. The white ring shows the sweep for ships. Missile echoes have a shorter reach.").clicked() {
                 self.command(Command::Ping { body: b.id });
             }
             if b.kind == BodyKind::Ship {
@@ -3225,6 +3267,8 @@ impl LuminalApp {
         let planning=ui.input(|i|i.key_down(egui::Key::G)) && self.jump_select.is_none()
             && self.debrief.is_none() && view.outcome.is_none() && command_ship.is_some();
         let mut labels = Labels {reserved:vec![deck::chart_toolbar(rect).expand(4.), tracking_banner],..Default::default()};
+        let warning_rect=self.warning.rect(tracking_banner,view);
+        if let Some(r)=warning_rect {labels.reserved.push(r.expand(3.));}
         // Reserve the actual marker footprint before placing names. On a
         // square chart the system overview packs contacts closer together.
         let protected=view.bodies.iter().filter(|b|b.kind!=BodyKind::Missile).map(|b|b.pos)
@@ -3355,7 +3399,6 @@ impl LuminalApp {
         // Round-trip range while the pulse is in the picture. After it leaves, the ring stays at full range until the wall-clock fade ends.
         let wall_now = ui.input(|i| i.time);
         let held_pings = self.held_pings.clone();
-        let held_bearings = self.held_bearings.clone();
         let held_hostile = self.held_hostile.clone();
         for held in &held_pings {
             let Some((range, opacity)) = own_ping_appearance(held, view, wall_now) else { continue; };
@@ -3424,16 +3467,7 @@ impl LuminalApp {
             }
             draw_contact(&painter, &cam, rect, view, c, CONTACT, selected, !grouped.contains(&c.id) && (!self.quiet_detections || selected), &mut labels, &ping_fade, self.contact_forecasts.entry((false,c.id)).or_default());
         }
-        // A bearing that has already left the picture. Quiet still hides a live fleet fan; this is the one the simulation dropped.
-        let live_contacts:BTreeSet<ContactId>=view.contacts.iter().map(|c| c.id).collect();
-        for held in &held_bearings {
-            if live_contacts.contains(&held.id) {continue;}
-            let fade=indicator_opacity(wall_now-held.seen_at);
-            if fade<=0.0 {continue;}
-            let selected=inspected_contact==Some(held.id);
-            let color=if held_hostile.iter().any(|p| p.sighting.contact==held.id && indicator_opacity(wall_now-p.seen_at)>0.0) {Color32::from_rgb(255,155,45)} else {CONTACT};
-            draw_bearing_fan(&painter,&cam,rect,held.origin,held.bearing,f64::min(2.0*held.sigma,0.5),fade,held.reach,selected,held.label.clone(),color,&mut labels);
-        }
+        draw_last_sightings(&painter, &cam, rect, view, &mut labels, self.quiet_detections);
 
         // Standing orders: target orbits and intercept lines.
         for b in &view.bodies {
@@ -3537,12 +3571,20 @@ impl LuminalApp {
                         draw_cross(&painter, end, DANGER);
                     }
                 }
-                self.ship_headings.insert(b.id,b.heading);
+                // At high warp an entire flip can fit between frames. Let the
+                // hull and plume turn together without slowing manual input.
+                let heading = self.ship_headings.entry(b.id).or_insert(b.heading);
+                *heading = if b.autopilot.is_some() && !b.avoidance.active {
+                    smooth_ship_heading(*heading, b.heading, ui.input(|i| i.stable_dt as f64))
+                } else {
+                    b.heading
+                };
+                if (*heading - b.heading).length() > 0.005 { ui.ctx().request_repaint(); }
                 if b.kind==BodyKind::Ship {
                     heat_glow(&painter,p,b.thermal.heat_fraction(),b.thermal.dumping,wall_fx);
-                    draw_burn_vector(&painter,p,b.heading,b.thrust.length()/G0,1.0);
+                    draw_burn_vector(&painter,p,*heading,b.thrust.length()/G0,1.0);
                 }
-                draw_ship(&painter, p, b.vel, b.heading, c, selected, (b.kind==BodyKind::Ship).then_some(b.ship_class).flatten());
+                draw_ship(&painter, p, b.vel, *heading, c, selected, (b.kind==BodyKind::Ship).then_some(b.ship_class).flatten());
                 if matches!(b.jump,Some(JumpState::Spooling {..})) && ui.input(|i|i.time).rem_euclid(1.0)<0.6 {
                     let triangle=vec![p+EVec2::new(0.0,-24.0),p+EVec2::new(22.0,17.0),p+EVec2::new(-22.0,17.0)];
                     painter.add(Shape::closed_line(triangle,Stroke::new(2.0,pal().accent)));
@@ -3596,6 +3638,7 @@ impl LuminalApp {
             painter.text(tracking_banner.center_bottom()+EVec2::new(0.0,6.0),egui::Align2::CENTER_TOP,
                 format!("STELLAR FLARE · PASSIVE SENSORS DEGRADED · {}",fmt_age((until-view.time).max(0.0))),mono(11.0),pal().warm);
         }
+        if let Some(r)=warning_rect {self.warning.draw(&painter,r);}
         labels.paint(&painter);
         if planning && let (Some(ship),Some(pointer))=(command_ship,resp.hover_pos()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -3706,23 +3749,9 @@ impl LuminalApp {
         }
     }
 
-    /// Keep human-facing sensor marks after the simulation drops them.
-    /// A live bearing refreshes its hold, so the clock starts when the contact leaves.
-    /// A ping starts at the first sight; the same pulse does not refresh it.
+    /// Keep our own outbound pulse visible briefly at high time warp. Hostile
+    /// marks and bearings must expire on the same clock as the received view.
     fn remember_indicators(&mut self, view: &View, wall_now: f64) {
-        let mut live_bearings = BTreeSet::new();
-        for c in view.contacts.iter().filter(|c| c.track.is_none()) {
-            let Some(b) = best_command_bearing(view, c) else { continue; };
-            live_bearings.insert(c.id);
-            let origin = view.bodies.iter().find(|ship| ship.id == b.sensor).map_or(b.origin, |ship| ship.pos);
-            let held = HeldBearing { id: c.id, bearing: b.bearing, sigma: b.sigma, reach: b.max_range, origin, label: contact_label(c), seen_at: wall_now };
-            if let Some(slot) = self.held_bearings.iter_mut().find(|h| h.id == c.id) { *slot = held; }
-            else { self.held_bearings.push(held); }
-        }
-        self.held_bearings.retain(|h| {
-            if view.contacts.iter().any(|c| c.id == h.id && c.track.is_some()) { return false; }
-            live_bearings.contains(&h.id) || indicator_opacity(wall_now - h.seen_at) > 0.0
-        });
         for front in &view.pings {
             if let Some(held) = self.held_pings.iter_mut().find(|h| h.t_emit.to_bits() == front.t_emit.to_bits()) {
                 held.origin = front.origin;
@@ -3740,7 +3769,7 @@ impl LuminalApp {
                 self.held_hostile.push(HeldHostile { sighting: *ping, seen_at: wall_now });
             }
         }
-        self.held_hostile.retain(|h| view.hostile_pings.iter().any(|p| p.contact == h.sighting.contact) || indicator_opacity(wall_now - h.seen_at) > 0.0);
+        self.held_hostile.retain(|h| h.sighting.opacity(view.time) > 0. && (view.hostile_pings.iter().any(|p| p.contact == h.sighting.contact) || indicator_opacity(wall_now - h.seen_at) > 0.0));
     }
 
     fn hostile_ping_visible(&self, view: &View, id: ContactId, wall_now: f64) -> bool {
@@ -3910,17 +3939,6 @@ fn draw_weapon_ranges(painter:&egui::Painter,cam:&Camera,rect:Rect,ship:&BodyVie
 const FLEET_BEARING_CONE: f64 = 0.35;
 
 #[derive(Clone)]
-struct HeldBearing {
-    id: ContactId,
-    bearing: f64,
-    sigma: f64,
-    reach: f64,
-    origin: Vec2,
-    label: String,
-    seen_at: f64,
-}
-
-#[derive(Clone)]
 struct HeldOwnPing {
     origin: Vec2,
     t_emit: f64,
@@ -4025,7 +4043,7 @@ fn draw_bearing_fan(
     }
     let dir = EVec2::new(center.cos() as f32, -center.sin() as f32);
     let tip = clip_to_rect(rect, o, dir).filter(|p| p.distance(o) < reach).unwrap_or(ray(center, 1.0));
-    labels.add(tip - dir * 30.0, label, color.gamma_multiply(fade.max(0.3)));
+    labels.add(tip - dir * 30.0, label, color.gamma_multiply(fade));
 }
 
 /// Draw one fan for each tight group. Returns the contacts folded into those fans.
@@ -4062,6 +4080,37 @@ fn paint_fleet_fans(
     grouped
 }
 
+fn draw_last_sightings(p: &egui::Painter, cam: &Camera, rect: Rect, view: &View, labels: &mut Labels, quiet: bool) {
+    use luminal_core::session::LastMark;
+    for sighting in &view.last_sightings {
+        let age = view.time - sighting.received_at;
+        let fade = sighting_opacity(age);
+        let label = format!("{}  ·  LAST {:.0}s", sighting.id, age);
+        match sighting.mark {
+            LastMark::Position { center, radius } => {
+                let at = to_screen(cam, rect, center);
+                let tint = CONTACT.gamma_multiply(fade);
+                let r = ((radius / cam.km_per_px) as f32).max(8. + (age - params::TRACK_STALE_S.value) as f32 * 0.28);
+                if r < rect.size().length() * 2. {
+                    p.circle_stroke(at, r, Stroke::new(1., tint.gamma_multiply(0.6)));
+                }
+                // A hollow diamond has no current heading or velocity tail.
+                p.add(Shape::closed_line(vec![
+                    at + EVec2::new(-5., 0.), at + EVec2::new(0., -5.),
+                    at + EVec2::new(5., 0.), at + EVec2::new(0., 5.),
+                ], Stroke::new(1.4, tint)));
+                labels.add(at + EVec2::new(13., -6.), label, tint);
+            }
+            LastMark::Bearing { origin, angle, sigma } if !quiet => {
+                let spread = (2. * sigma + 0.001 * (age - params::TRACK_STALE_S.value)).min(0.5);
+                draw_bearing_fan(p, cam, rect, origin, angle, spread, fade, sensors::detection_ranges(1.)[3],
+                    false, label, CONTACT, labels);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_contact(
     painter: &egui::Painter,
@@ -4080,9 +4129,10 @@ fn draw_contact(
     let ping_opacity=ping.map(|p| displayed_ping_opacity(p,view.time,fade)).unwrap_or(0.0);
     let resolved_course=contact_has_course(c);
     let color=if resolved_course || ping_opacity<=0.0 {color} else {Color32::from_rgb(255,155,45).gamma_multiply(ping_opacity)};
-    let color = if c.stale { color.gamma_multiply(0.4) } else { color };
+    let opacity = if c.stale { 0.4 } else { sighting_opacity(view.time - c.last_received_at) };
     match &c.track {
         Some(t) => {
+            let color = color.gamma_multiply(opacity);
             if c.detection==sensors::DetectionLevel::Approximate {
                 let angle=0.5*(2.0*t.cov[0][1]).atan2(t.cov[0][0]-t.cov[1][1]);
                 let major=sigma_major(t.cov);
@@ -4122,7 +4172,7 @@ fn draw_contact(
             } else if resolved_course {
                 let heading=if t.vel.length()>0.0 {t.vel.normalized()} else {Vec2::new(0.0,1.0)};
                 let burn=(t.accel-view.system.gravity(t.pos,view.time)).length()/G0;
-                draw_burn_vector(painter,p,heading,burn,if c.stale {0.4} else {1.0});
+                draw_burn_vector(painter,p,heading,burn,opacity);
                 if !c.stale && let Some(report)=&c.damage {heat_glow(painter,p,report.heat_fraction,false,0.0);}
                 draw_contact_marker(painter, p, t.vel, color, selected, c.resolved_class);
             } else if ping.is_some() && ping_opacity>0.0 {
@@ -4542,7 +4592,6 @@ fn damaging_hit_blooms_are_larger_brighter_and_longer_lived() {
     assert!(hit_bloom_style(1.0,1.0).is_none());
 }
 
-#[cfg(test)]
 fn smooth_ship_heading(previous:Vec2,target:Vec2,dt:f64)->Vec2 {
     let angle=previous.y.atan2(previous.x);
     let difference=wrap_angle(target.y.atan2(target.x)-angle);

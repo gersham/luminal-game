@@ -16,7 +16,9 @@ Current implementation details and prototype limits: [Tactical refinement pass](
 
 Player-facing terminology follows the **modern, post-WWII Royal Navy terminology principle** in GAME_MECHANICS.md, favouring contemporary usage. Shared track labels are formatted centrally through `ContactId` so map, orders, alerts and weapons use the same designation.
 
-The live deck occupies the left edge beside a square chart. The clock, Helm and Fire Control each have their own fixed region. Only the information area changes when switching between Overview, Systems, Fleet, Log, Settings and the contact report. Overflow scrolls within that area. The latest report stays at the foot of the deck. In Lifeline the unarmed ship uses four rescue cards. The debrief stacks the timeline and ledger in the same column.
+The left deck uses 432 points of a 1152 × 720 layout. At 16:10 the chart is square. Wider windows give all extra width to the chart while keeping the same scale on both map axes. Narrower windows can shrink the deck to 400 points. Flight, rescue and replay all use this split.
+
+The clock, Helm and Fire Control each have their own fixed region. Only the information area changes when switching between Overview, Systems, Fleet, Log, Settings and the contact report. Overflow scrolls within that area. The latest report stays at the foot of the deck. In Lifeline the unarmed ship uses four rescue cards. The debrief stacks the timeline and ledger in the same column.
 
 Ship readings come from the player's own view. Target damage comes from the last received echo. Unknown target thrust stays unknown. No View As control is exposed. Unresolved contacts use T1; resolution changes the prefix to the configured class (FF1, BB1, CV1), preserving the contact number. CV for cruiser is the requested game convention, not a claim about real naval classification.
 

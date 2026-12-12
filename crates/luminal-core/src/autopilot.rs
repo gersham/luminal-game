@@ -85,7 +85,7 @@ const MOVE_BRAKE_FRACTION: f64 = 0.8;
 /// Fraction of the drive an intercept plans to brake with.
 const INTERCEPT_BRAKE_FRACTION: f64 = 0.5;
 /// Final-approach time constant: inside the braking curve the ship eases in, s.
-const FINAL_TAU_S: f64 = 60.0;
+const FINAL_TAU_S: f64 = 4.0 * VELOCITY_TAU_S;
 
 pub struct Approach {
     pub thrust: Vec2,
@@ -111,7 +111,14 @@ fn approach(ship: State, dest: State, ff: Vec2, stop_at: f64, brake: f64, max_ac
     // The fastest proper speed from which braking at `brake` still stops within `gap`:
     // relativistic stopping distance is (c²/a)(γ − 1).
     let stop_u = |d: f64| C * ((1.0 + brake * d / (C * C)).powi(2) - 1.0).max(0.0).sqrt();
-    let speed = gap.signum() * stop_u(gap.abs()).min(gap.abs() / FINAL_TAU_S).max(-50.0);
+    // Join the braking curve tangentially to the final approach. A hard
+    // minimum here used to double the requested deceleration at the join.
+    let blend = brake * FINAL_TAU_S.powi(2);
+    let speed = if gap.abs() <= blend {
+        gap / FINAL_TAU_S
+    } else {
+        gap.signum() * stop_u(gap.abs() - 0.5 * blend)
+    };
     // Work in proper velocity, which is what thrust changes. Destinations move slowly,
     // so subtracting proper velocities is an adequate relative measure.
     let u_rel = proper_velocity(ship.vel) - proper_velocity(dest.vel);
@@ -128,6 +135,17 @@ fn approach(ship: State, dest: State, ff: Vec2, stop_at: f64, brake: f64, max_ac
 /// Guidance to stop at a destination that moves with a celestial frame.
 pub fn move_to(ship: State, dest: State, ff: Vec2, max_accel: f64) -> Approach {
     approach(ship, dest, ff, 0.0, MOVE_BRAKE_FRACTION * max_accel, max_accel)
+}
+
+impl Approach {
+    /// Don't chase the last few metres per second of a noisy contact fix.
+    /// Blend corrections back in as either drift or distance grows. Exact
+    /// destinations and friendly telemetry keep full velocity matching.
+    pub fn on_track(mut self, tolerance_km: f64) -> Self {
+        let error = (self.gap.abs() / tolerance_km).max(self.rel_speed / 0.35);
+        self.thrust = self.thrust * (error - 1.0).clamp(0.0, 1.0);
+        self
+    }
 }
 
 /// Guidance to close on a target, match its velocity and hold station at `STANDOFF_KM`.
@@ -376,7 +394,7 @@ pub fn avoid(sys: &System, ship: State, t: f64, desired: Vec2, max_accel: f64) -
     Avoidance { thrust: best.0, active: true, impossible: true }
 }
 
-fn clamp(v: Vec2, max: f64) -> Vec2 {
+pub(crate) fn clamp(v: Vec2, max: f64) -> Vec2 {
     let l = v.length();
     if l < DEADBAND {
         Vec2::ZERO
@@ -608,6 +626,21 @@ mod tests {
         assert!(peak > 0.15 * C, "peak {} c", peak / C);
         assert!((ship.pos - dest.pos).length() < 5.0, "off by {} km", (ship.pos - dest.pos).length());
         assert!(ship.vel.length() < 0.01);
+    }
+
+    #[test]
+    fn intercept_ignores_small_fix_changes_but_arrests_significant_drift() {
+        let ship = State { pos: Vec2::ZERO, vel: Vec2::new(0., 100.) };
+        for sign in [-1., 1.] {
+            let mut target = State {
+                pos: Vec2::new(STANDOFF_KM + sign * 8., 5.),
+                vel: ship.vel + Vec2::new(sign * 0.1, sign * 0.2),
+            };
+            let order = |dest| rendezvous(ship, dest, Vec2::ZERO, 1.).on_track(20.);
+            assert_eq!(order(target).thrust, Vec2::ZERO);
+            target.vel.x = sign * 2.;
+            assert!(sign * order(target).thrust.x > 0.);
+        }
     }
 
     #[test]

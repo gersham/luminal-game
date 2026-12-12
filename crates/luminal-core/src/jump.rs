@@ -41,6 +41,8 @@ impl World {
         if b.kind!=BodyKind::Ship || !b.ship_class.is_some_and(ShipClass::has_jump_drive) {return Err(OrderError::JumpUnavailable);}
         if b.operating_effectiveness(crate::damage::System::Jump)<=0.0 {return Err(OrderError::JumpUnavailable);}
         if t<b.jump_ready_at {return Err(OrderError::JumpRecovering);}
+        if b.controls.emcon.is_some() { self.set_emcon(id, false)?; }
+        let b = &mut self.bodies[id.0 as usize];
         b.advance_thermal(t);
         b.jump=Some(JumpState::Spooling {destination,depart_at:t+SPOOL_SECONDS});
         b.commanded=Vec2::ZERO;b.autopilot=None;b.route=None;

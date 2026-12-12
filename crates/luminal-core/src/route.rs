@@ -16,8 +16,16 @@ impl FlightRoute {
         let t=u-i as f64;
         let p0=self.points[i.saturating_sub(1)];
         let p1=self.points[i];let p2=self.points[i+1];let p3=self.points[(i+2).min(end)];
-        (p1*2.0+(p2-p0)*t+(p0*2.0-p1*5.0+p2*4.0-p3)*(t*t)
-            +(-p0+p1*3.0-p2*3.0+p3)*(t*t*t))*0.5
+        // Short legs between long ones must never loop back on themselves.
+        // Share each knot's tangent and limit it to the shorter adjacent leg.
+        let tangent = |a: Vec2, b: Vec2| {
+            (a.normalized() + b.normalized()) * (0.5 * a.length().min(b.length()))
+        };
+        let leg = p2 - p1;
+        let entry = if i == 0 { leg } else { tangent(p1 - p0, leg) };
+        let exit = if i + 1 == end { leg } else { tangent(leg, p3 - p2) };
+        p1 + leg * (t * t * (3.0 - 2.0 * t))
+            + entry * (t * (1.0 - t).powi(2)) - exit * (t * t * (1.0 - t))
     }
 
     /// Thrust, monotonic curve progress, and whether the last point was passed.
@@ -45,12 +53,15 @@ impl FlightRoute {
             return (Vec2::ZERO,end,true);
         }
         if accel<=0.0 {return (Vec2::ZERO,progress,false);}
-        let segment=(progress.floor() as usize).min(self.points.len()-2);
-        let span=(self.points[segment+1]-self.points[segment]).length().max(1.0);
+        // One cruise speed for the course. Passing a closely spaced pair of
+        // markers on a straight no longer demands a brake and a second burn.
+        let span = self.points.windows(2).map(|p| (p[1] - p[0]).length()).sum::<f64>() / end;
         let speed=(accel*span).sqrt().max(1.0);
-        let lookahead=(state.vel.length().powi(2)/(2.0*accel)).max(span*0.1).max(10.0);
+        let min_response = 2.0 * crate::params::SENSOR_FRAME_S.value;
+        let lookahead=(state.vel.length().powi(2)/(2.0*accel)).max(span*0.1).max(speed * min_response);
         let mut remaining=lookahead;
-        let mut aim=self.sample(progress);
+        let on_curve = self.sample(progress);
+        let mut aim=on_curve;
         let mut u=progress;
         while u<end && remaining>0.0 {
             let next=(u+0.05).min(end);let point=self.sample(next);
@@ -60,16 +71,40 @@ impl FlightRoute {
             u=next;
         }
         if remaining>0.0 {aim=aim+tangent*remaining;}
-        let desired_velocity=(aim-state.pos).normalized()*speed;
-        let response=(lookahead/speed).clamp(5.0,300.0);
+        // Follow the bend ahead. Within a narrow corridor, leave a parallel
+        // course alone instead of constantly steering back to the centreline.
+        let error = on_curve - state.pos;
+        let correction = error.normalized() * (error.length() - 0.06 * lookahead).max(0.0);
+        let desired_velocity=(aim - on_curve + correction).normalized()*speed;
+        let response=(lookahead/speed).clamp(min_response,300.0);
         let thrust=(desired_velocity-state.vel)*(1.0/response)-gravity;
-        (if thrust.length()>accel {thrust.normalized()*accel} else {thrust},progress,false)
+        (crate::autopilot::clamp(thrust, accel),progress,false)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closely_spaced_markers_do_not_reverse_a_straight_run() {
+        let mut route = FlightRoute {
+            points: [0., 200_000., 222_000., 650_000., 700_000.].map(|x| Vec2::new(x, 0.)).to_vec(),
+            progress: 0.,
+        };
+        let mut ship = State { pos: Vec2::new(0., 50.), vel: Vec2::ZERO };
+        for _ in 0..300 {
+            let (thrust, progress, passed) = route.guide(ship, 1., Vec2::ZERO);
+            assert!(thrust.x >= 0. && thrust.y.abs() < 1e-9, "{thrust:?} at {progress}");
+            assert!(progress >= route.progress);
+            route.progress = progress;
+            if passed {
+                assert!(ship.pos.x >= 700_000. && ship.vel.x > 0.);
+                return;
+            }
+            ship = crate::kinematics::advance(ship, thrust, crate::params::SENSOR_FRAME_S.value);
+        }
+        panic!("did not finish the route");
+    }
     #[test] fn curve_passes_through_control_points() {
         let route=FlightRoute {points:vec![Vec2::ZERO,Vec2::new(1000.0,500.0),Vec2::new(2000.0,0.0)],progress:0.0};
         for (i,p) in route.points.iter().enumerate() {assert!((route.sample(i as f64)-*p).length()<1e-9);}

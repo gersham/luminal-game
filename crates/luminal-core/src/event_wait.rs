@@ -10,6 +10,7 @@ struct Picture {
     contacts:Vec<(ContactId,DetectionLevel)>,
     ships:Vec<(BodyId,[Condition;System::COUNT],u8)>,
     combat_at:f64,
+    flare_at:f64,
     beam_contacts:Vec<ContactId>,
 }
 impl Picture {
@@ -19,6 +20,7 @@ impl Picture {
             contacts:v.contacts.iter().map(|c|(c.id,c.detection)).collect(),
             ships:v.bodies.iter().filter(|b|b.controllable).map(|b|(b.id,b.damage.damage.systems,match b.jump {None=>0,Some(JumpState::Spooling {..})=>1,Some(JumpState::Transit {..})=>2})).collect(),
             combat_at:v.combat.iter().map(|e|e.received_at).max_by(f64::total_cmp).unwrap_or(f64::NEG_INFINITY),
+            flare_at:v.launch_flares.values().copied().fold(f64::NEG_INFINITY, f64::max),
             beam_contacts:v.contacts.iter().filter(|c|c.track.as_ref().is_some_and(|tr|v.bodies.iter().any(|b|b.controllable && (tr.pos-b.pos).length()<=params::SHIP_BEAM_AUTO_RANGE_LS.value*crate::units::LIGHT_SECOND))).map(|c|c.id).collect(),
         }
     }

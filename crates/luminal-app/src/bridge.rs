@@ -139,7 +139,7 @@ impl Snapshot {
                 .contacts
                 .iter()
                 .any(|c| !c.stale && !c.decoy && !c.resolved_missile && c.track.is_some()),
-            incoming: v.contacts.iter().any(|c| !c.stale && c.resolved_missile),
+            incoming: ship.is_some_and(|b| warning::incoming(v, b).is_some()),
             critical: ship.is_some_and(|b| b.thermal.heat_fraction() >= 0.9),
             damaged: ship.is_some_and(|b| b.damage.damage.hull < b.damage.damage.hull_max),
             aboard: v.rescue.map_or(0, |r| r.aboard()),

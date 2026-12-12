@@ -65,6 +65,12 @@ The contact cue was replaced on 2026-09-29 by the original synthesized warning
 in `scripts/generate-contact-audio.py`: two low, descending bell strikes,
 1.8 seconds, mono 24 kHz PCM, peak 0.24. It has priority over routine weapon
 sounds and can replace an occupied voice; its two-second cooldown still applies.
+The same script generates `contact-lost.wav`, a softer, falling 0.95-second
+bell when a live track fades. A fresh sighting brings back the acquisition
+cue. Quiet detections suppress both sounds.
+The script also generates `launch-flash.wav`. Two quick rising notes announce
+a visible launch. The longer alarm plays when a group of incoming missiles
+appears near the player's ship.
 The spinal cue is likewise generated locally by `scripts/generate-spinal-audio.py`.
 
 ## Effects resynthesized, 18 November 2026

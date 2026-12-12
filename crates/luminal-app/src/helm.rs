@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn resizing_keeps_square_plot_and_both_command_rows_in_view() {
+    fn resizing_gives_extra_width_to_the_plot_and_keeps_both_command_rows_in_view() {
         use deck::Icon;
         for scenario in [Scenario::Relief, Scenario::Lifeline] {
             let mut app =
@@ -290,15 +290,21 @@ mod tests {
                     app.debrief = Some(debrief_view::DebriefState::new(data, app.own_faction()));
                 }
                 for (w, h) in [
+                    (1440., 900.),
+                    (1920., 900.),
                     (1920., 1080.),
                     (1366., 768.),
                     (1280., 720.),
+                    (2560., 720.),
                     (1024., 600.),
                     (800., 600.),
                     (800., 800.),
+                    (2560., 2880.),
                     (640., 360.),
                     (600., 330.),
                     (2880., 1800.),
+                    (5120., 2160.),
+                    (3440., 1440.),
                 ] {
                     let scale = deck::scale(EVec2::new(w, h));
                     let mut input = egui::RawInput {
@@ -324,7 +330,7 @@ mod tests {
                     let mut output = ctx.run_ui(input, |ui| {
                         app.frame(ui);
                         if !replay && scenario != Scenario::Lifeline {
-                            let height = app.map_size.y * scale;
+                            let split = w - app.map_size.x * scale;
                             for icon in [
                                 Icon::Run,
                                 Icon::Next,
@@ -335,6 +341,7 @@ mod tests {
                                 Icon::Close,
                                 Icon::Coast,
                                 Icon::Stop,
+                                Icon::Silent,
                                 Icon::Ping,
                                 Icon::Decoy,
                                 Icon::Jump,
@@ -353,23 +360,29 @@ mod tests {
                                     hit.interact_rect.contains_rect(r.shrink(1.))
                                         && r.top() >= 0.
                                         && r.bottom() * scale <= h + 0.51
-                                        && r.right() * scale <= w - height + 0.51,
-                                    "{icon:?} at {w}×{h} height {height}: {r:?}, clipped to {:?}",
+                                        && r.right() * scale <= split + 0.51,
+                                    "{icon:?} at {w}×{h} split {split}: {r:?}, clipped to {:?}",
                                     hit.interact_rect
                                 );
                             }
                         }
                     });
                     output.textures_delta.clear();
+                    let width = app.map_size.x * scale;
                     let height = app.map_size.y * scale;
+                    let split = w - width;
                     assert_eq!(previous, app.map_size, "zoom drift at {w}×{h}");
-                    assert!((app.map_size.x - app.map_size.y).abs() * scale < 0.1);
                     assert!(
                         height >= 0.7 * h - 0.1 && height <= h + 0.51,
                         "{w}×{h}: {height}"
                     );
-                    if w / h >= 1.56 {
+                    if w / h >= 1.6 {
+                        // The 1440×900 deck is 540 pixels wide. A wider
+                        // window at the same height must keep that boundary.
+                        assert!((split - 0.6 * h).abs() <= 0.51, "{w}×{h}: {split}");
                         assert!((height - h).abs() <= 0.51);
+                    } else if w >= h {
+                        assert!((width - height).abs() <= 0.51, "{w}×{h}");
                     }
                     let labels: &[&str] = if replay {
                         &["LIVE PLOT"]
@@ -387,7 +400,7 @@ mod tests {
                                 let r = Rect::from_min_size(t.pos, t.galley.size());
                                 t.galley.text() == label
                                     && r.top() >= 0.
-                                    && r.right() * scale <= w - height + 0.51
+                                    && r.right() * scale <= split + 0.51
                                     && r.bottom() * scale <= h
                                     && s.clip_rect.contains_rect(r.shrink(1.))
                             }),
@@ -399,6 +412,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn long_ship_and_class_names_fit_above_the_readouts() {
+        let mut app = LuminalApp::new_with_scenario(
+            Scenario::Relief,
+            ShipClass::Cruiser,
+            theme::Theme::Culture,
+        );
+        let view = app.session.view(app.role);
+        let ship = view.bodies.iter().find(|b| b.controllable).unwrap();
+        let output = frame(&mut app, &egui::Context::default(), vec![]);
+        let bounds = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    (t.galley.text() == label
+                        && r.right() <= 432.
+                        && s.clip_rect.contains_rect(r.shrink(1.)))
+                    .then_some(r)
+                })
+                .unwrap_or_else(|| panic!("clipped or missing {label}"))
+        };
+        let name = bounds(&ship.name);
+        let class = bounds(ship.display_class.as_deref().unwrap());
+        let hull = bounds("Hull");
+        assert!(
+            name.bottom() <= class.top() && class.bottom() < hull.top(),
+            "name {name:?}, class {class:?}, hull {hull:?}"
+        );
+    }
+
+    #[test]
+    fn widened_plot_accepts_orders_up_to_the_deck_edge() {
+        let mut app = relief();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.track_player = false;
+        app.intro = Intro::Done;
+        app.camera.km_per_px = 1000.;
+        // At 1280×720 this strip used to belong to the controls.
+        let click_at = Pos2::new(492., 330.);
+        let plot = Rect::from_min_max(Pos2::new(432., 0.), Pos2::new(1280., 720.));
+        let point = to_world(&app.camera, plot, click_at);
+        click(&mut app, &ctx, PointerButton::Secondary, click_at);
+        let Some(Order::MoveTo { frame, offset }) = order(&app) else {
+            panic!("expected a course to the clicked point");
+        };
+        let dest = app.session.view(app.role).celestials[frame].pos + offset;
+        assert!((dest - point).length() < 0.01);
+    }
+
     fn press_icon(app: &mut LuminalApp, ctx: &egui::Context, icon: deck::Icon) {
         frame(app, ctx, vec![]);
         let pos = ctx
@@ -407,6 +475,23 @@ mod tests {
             .rect
             .center();
         click(app, ctx, PointerButton::Primary, pos);
+    }
+
+    #[test]
+    fn silent_running_stays_on_the_helm_and_ping_breaks_it() {
+        let mut app = relief();
+        let ctx = egui::Context::default();
+        let own = |a: &LuminalApp| a.session.view(a.role).bodies.into_iter().find(|b| b.controllable).unwrap();
+        app.station = deck::Station::Log;
+        press_icon(&mut app, &ctx, deck::Icon::Silent);
+        assert!(own(&app).controls.emcon.is_some());
+        assert_eq!(own(&app).thrust, Vec2::ZERO);
+        press(&mut app, &ctx, Key::Q);
+        assert!(own(&app).controls.emcon.is_none());
+        press(&mut app, &ctx, Key::Q);
+        press_icon(&mut app, &ctx, deck::Icon::Ping);
+        assert!(own(&app).controls.emcon.is_none());
+        assert_eq!(own(&app).emissivity.ping, 1.);
     }
 
     #[test]

@@ -18,17 +18,11 @@ fn advice(text: impl Into<String>, urgent: bool) -> Option<Advice> { Some(Advice
 pub(crate) fn pwo_advice(view: &View, ship: &BodyView) -> Option<Advice> {
     if view.outcome.is_some() || ship.jump.is_some() { return None; }
     let heat = ship.thermal.heat_fraction();
-    let inbound: Vec<&ContactView> = view.contacts.iter().filter(|c| c.resolved_missile && !c.resolved_interceptor && !c.stale)
-        .filter(|c| c.track.as_ref().is_some_and(|t| (t.vel - ship.vel).dot(ship.pos - t.pos) > 0.0))
-        .collect();
     if heat >= 0.85 {
         return advice(format!("Heat at {:.0}%. Ease the drive, or open radiators to dump it: the drive and lasers stop while they are open.", heat * 100.0), true);
     }
-    if !inbound.is_empty() {
-        let nearest = inbound.iter().filter_map(|c| c.track.as_ref().map(|t| (t.pos - ship.pos).length())).fold(f64::INFINITY, f64::min);
-        let decoy = if ship.decoys > 0 { " A decoy now takes their track with it." } else { "" };
-        return advice(format!("{} round{} inbound, nearest {}. Interceptors and point defence fire themselves; EVADE AUTO dodges.{decoy}",
-            inbound.len(), if inbound.len() == 1 { "" } else { "s" }, fmt_distance(nearest)), true);
+    if warning::incoming(view,ship).is_some() {
+        return advice("Missiles closing. Space pauses the clock while you give orders.", true);
     }
     if heat >= 0.6 {
         return advice(format!("Heat at {:.0}%. Above half, thrust starts to fall away.", heat * 100.0), false);

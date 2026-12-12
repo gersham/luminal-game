@@ -261,6 +261,42 @@ pub struct BearingView {
     pub emitted_at: f64,
 }
 
+/// A fading map annotation. No velocity, current course or targetable track.
+#[derive(Clone, Copy, Debug)]
+pub struct LastSighting {
+    pub id: ContactId,
+    pub received_at: f64,
+    pub mark: LastMark,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum LastMark {
+    Position { center: Vec2, radius: f64 },
+    Bearing { origin: Vec2, angle: f64, sigma: f64 },
+}
+
+impl LastSighting {
+    fn from_contact(c: &crate::mind::Contact, now: f64, system: &System) -> Option<Self> {
+        let received_at = c.last_received_at();
+        let age = now - received_at;
+        let coast = age - params::TRACK_STALE_S.value;
+        if coast < 0. || age >= params::TRACK_LOST_S.value { return None; }
+        // Freeze the picture at loss. Only its uncertainty grows from here.
+        let mark = if let Some(track) = c.estimate(received_at, system) {
+            let track = track.at(received_at + params::TRACK_STALE_S.value, system);
+            let cov = track.pos_cov();
+            let sigma = (cov[0][0] + cov[1][1]).max(0.).sqrt();
+            let radius = 2. * sigma + track.vel().length() * coast + crate::sensors::movement_radius(coast);
+            LastMark::Position { center: track.pos(), radius }
+        } else {
+            let o = c.bearings.values().max_by(|a,b| a.decider_received_at.total_cmp(&b.decider_received_at))?;
+            let Measurement::Bearing { bearing, sigma } = o.measurement else { return None };
+            LastMark::Bearing { origin: o.origin, angle: bearing, sigma }
+        };
+        Some(Self { id: c.id, received_at, mark })
+    }
+}
+
 /// Something the faction has sensed. Only received identity is included; no truth IDs.
 #[derive(Clone, Debug)]
 pub struct ContactView {
@@ -343,6 +379,8 @@ pub struct View {
     pub jump_events:Vec<crate::world::CombatEvent>,
     pub withdrawals:BTreeMap<ContactId,f64>,
     pub hostile_pings: Vec<PingSighting>,
+    /// Receipt time of each contact's last observed offensive launch flare.
+    pub launch_flares: BTreeMap<ContactId, f64>,
     pub combat: Vec<crate::world::CombatEvent>,
     pub pending_orders: usize,
     /// Earliest in-flight order arrival for each ship, seconds of game time.
@@ -355,6 +393,7 @@ pub struct View {
     /// Own emitted pulses only (all pulses for the spectator).
     pub pings: Vec<OwnPing>,
     pub contacts: Vec<ContactView>,
+    pub last_sightings: Vec<LastSighting>,
     pub celestials: Vec<CelestialView>,
     /// Own losses whose reports have arrived; the spectator sees truth.
     pub losses: Vec<LossView>,
@@ -415,8 +454,8 @@ impl LocalSession {
     pub fn tick(&mut self, wall_dt: f64) {
         self.tick_with_deadline(wall_dt,None);
     }
-    /// Keep input/rendering responsive under load. Requested warp is retained;
-    /// achieved simulation speed is lower when the event budget is exhausted.
+    /// Yield a frame on first contact so the player and AUTO can react before
+    /// the next part of a fast tick. This never changes the selected warp.
     pub fn tick_realtime(&mut self,wall_dt:f64) {
         self.tick_with_deadline(wall_dt,Some(std::time::Instant::now()+std::time::Duration::from_millis(8)));
     }
@@ -466,6 +505,7 @@ impl LocalSession {
             if let Some(alert) = self.world.advance_until_alert_budgeted(until, self.event_wait_watch().or(self.watch),deadline) {
                 self.last_alert = Some((alert.t, self.describe(&alert)));
                 if self.finish_event_wait(true) {break;}
+                if deadline.is_some() && matches!(alert.kind, AlertKind::NewContact(_)) {break;}
                 if self.world.time()>=t { break; }
                 continue;
             }
@@ -749,7 +789,7 @@ impl LocalSession {
                     route:if b.autopilot.is_some_and(|a|a.order==Order::Route) {b.route.clone()} else {None},
                     avoidance: b.avoidance,
                     drive_limit: b.drive_limit,
-                    navigation_accel: b.max_accel().min(b.drive_limit),
+                    navigation_accel: b.navigation_accel(),
                     magazine: b.magazine,
                     missile_ready_at: b.missile_ready_at,
                     missile_queued: b.missile_queued,
@@ -774,12 +814,22 @@ impl LocalSession {
             })
             .collect();
 
+        let mut last_sightings = vec![];
         let contacts = match role {
             Role::Spectator => vec![],
             Role::Faction(f) => w.perception(f).map(|p| {
                 p.contacts
                     .values()
-                    .filter(|c| !w.contact_retired(f, c.id) && c.detection(t)!=crate::sensors::DetectionLevel::None)
+                    .filter(|c| !w.contact_retired(f, c.id))
+                    .filter(|c| {
+                        if c.detection(t) != crate::sensors::DetectionLevel::None { return true; }
+                        if let Some(mark) = LastSighting::from_contact(c, t, &w.system)
+                            && !(c.resolved && w.body_for_contact(f, c.id).is_some_and(|id| w.bodies[id.0 as usize].kind == BodyKind::Missile))
+                        {
+                            last_sightings.push(mark);
+                        }
+                        false
+                    })
                     .filter(|c| c.detection(t)>=crate::sensors::DetectionLevel::Resolved
                         || !w.body_for_contact(f,c.id).is_some_and(|id|w.bodies[id.0 as usize].interceptor.is_some()))
                     .map(|c| {
@@ -790,6 +840,7 @@ impl LocalSession {
                         let bearings = c
                             .bearings
                             .values()
+                            .filter(|o| t - o.decider_received_at < params::TRACK_STALE_S.value)
                             .filter_map(|o| match o.measurement {
                                 Measurement::Bearing { bearing, sigma } => Some(BearingView {
                                     max_range:crate::sensors::detection_ranges(crate::sensors::REFERENCE_EF)[3]
@@ -819,15 +870,13 @@ impl LocalSession {
                             resolved_kind:if c.resolved {w.body_for_contact(f,c.id).map(|id|w.bodies[id.0 as usize].kind)} else {None},
                             resolved_missile: c.resolved && w.body_for_contact(f,c.id)
                                 .is_some_and(|id|w.bodies[id.0 as usize].kind==BodyKind::Missile),
-                            quality: if t - c.last.decider_received_at > params::TRACK_LOST_S.value { "lost" }
-                                else if t - c.last.decider_received_at > params::TRACK_STALE_S.value { "stale" }
-                                else {detection.label()},
-                            stale: t - c.last.decider_received_at > params::TRACK_STALE_S.value,
+                            quality: detection.label(),
+                            stale: false,
                             id: c.id,
                             track,
                             bearings,
                             last_emitted_at: c.last.emitted_at,
-                            last_received_at: c.last.decider_received_at,
+                            last_received_at: c.last_received_at(),
                             last_source: c.last.source,
                             last_snr: c.last.snr,
                             last_range,
@@ -871,6 +920,7 @@ impl LocalSession {
             jump_events:w.jump_events(match role {Role::Faction(f)=>Some(f),Role::Spectator=>None}),
             withdrawals:match role {Role::Faction(f)=>w.withdrawal_notices(f),Role::Spectator=>BTreeMap::new()},
             hostile_pings: w.hostile_pings(match role { Role::Faction(f) => Some(f), Role::Spectator => None }),
+            launch_flares: match role {Role::Faction(f) => w.launch_flares(f), Role::Spectator => BTreeMap::new()},
             combat: w.combat_events(match role { Role::Spectator => None, Role::Faction(f) => Some(f) }),
             pending_orders: match role { Role::Spectator => 0, Role::Faction(f) => w.pending_orders(f) },
             order_eta: w.order_etas(match role { Role::Spectator => None, Role::Faction(f) => Some(f) }),
@@ -892,6 +942,7 @@ impl LocalSession {
                 origin:front.origin,t_emit:front.t_emit,useful_range:crate::sensors::ping_range(crate::sensors::REFERENCE_EF) * w.bodies[id.0 as usize].sensor_rating()/100.0 * w.bodies[id.0 as usize].operating_effectiveness(crate::damage::System::Active) * if matches!(w.bodies[id.0 as usize].kind,BodyKind::Probe|BodyKind::Missile) { params::PROBE_SENSOR_FACTOR.value.sqrt() } else {1.0}
             }).collect(),
             contacts,
+            last_sightings,
             celestials,
             losses,
             system: w.system.clone(),
@@ -1030,6 +1081,80 @@ mod tests {
     }
 
     #[test]
+    fn hide_and_seek_ping_crosses_once_before_the_echo_and_fades_under_the_same_id() {
+        let mut w = scenario::Scenario::HideAndSeek.build(42, scenario::home_system());
+        let emitter = BodyId(0);
+        let listener = BodyId(1);
+        w.set_thrust(listener, Vec2::ZERO).unwrap();
+        w.reset_platform_history(listener);
+        let a = w.bodies[0].trajectory.state_at(0.).unwrap().pos;
+        let b = w.bodies[1].trajectory.state_at(0.).unwrap().pos;
+        let delay = (a - b).length() / crate::units::C;
+        let mut s = LocalSession::new(w);
+        let mine = Role::Faction(ESCORT);
+        let theirs = Role::Faction(RAIDER);
+        s.command(mine, Command::Ping { body: emitter }).unwrap();
+        assert_eq!(s.view(mine).bodies[0].emissivity.state(), crate::signature::Signature::Flare);
+        s.world.advance_to(delay - 15.);
+        assert!(s.view(theirs).contacts.is_empty());
+        s.world.advance_to(delay + 15.);
+        let seen = s.view(theirs);
+        let id = seen.contacts[0].id;
+        assert!(seen.contacts[0].track.is_some());
+        assert!(s.view(mine).contacts.is_empty(), "the echo has not returned");
+        s.world.advance_to(delay + 75.);
+        let dim = s.view(theirs);
+        assert!(dim.contacts.is_empty());
+        assert_eq!(dim.last_sightings[0].id, id);
+        assert!(s.world.perception(RAIDER).unwrap().contacts[&id].estimate(dim.time, &dim.system).is_none());
+        s.world.advance_to(delay + 110.);
+        assert!(s.view(theirs).last_sightings.is_empty());
+        s.world.advance_to(2. * delay + 12.);
+        assert!(s.view(mine).contacts.iter().any(|c| c.last_source == Source::Echo));
+        let next = s.world.time();
+        s.command(mine, Command::Ping { body: emitter }).unwrap();
+        s.world.advance_to(next + delay + 15.);
+        let again = s.view(theirs);
+        assert_eq!(again.contacts.len(), 1);
+        assert_eq!(again.contacts[0].id, id);
+        assert!(again.last_sightings.is_empty());
+    }
+
+    #[test]
+    fn fading_position_is_fixed_and_uncertainty_grows_until_loss() {
+        let specs = (0..2).map(|i| crate::world::BodySpec {
+            name: format!("Ship {i}"), kind: BodyKind::Ship, faction: FactionId(i),
+            state: crate::kinematics::State { pos: Vec2::new(i as f64 * crate::units::LIGHT_SECOND, 0.), vel: Vec2::ZERO },
+            thrust: Vec2::ZERO, magazine: 0,
+        }).collect();
+        let mut s = LocalSession::new(World::new(System::default(), specs, 60., 42));
+        let role = Role::Faction(FactionId(0));
+        s.world.advance_to(10.);
+        let contact = &s.view(role).contacts[0];
+        let id = contact.id;
+        let received = contact.last_received_at;
+        for body in &mut s.world.bodies { body.sensors = crate::sensors::SensorSuite {
+            passive: false, active: false, direction_finding: false,
+        }; }
+        let mut previous = None;
+        for time in [20., 59.] {
+            s.world.advance_to(received + time);
+            let v = s.view(role);
+            assert!(v.contacts.is_empty());
+            assert_eq!(v.last_sightings.len(), 1);
+            assert_eq!(v.last_sightings[0].id, id);
+            let LastMark::Position { center, radius } = v.last_sightings[0].mark else { panic!("expected a position"); };
+            if let Some((pos, r)) = previous {
+                assert_eq!(center, pos);
+                assert!(radius > r);
+            }
+            previous = Some((center, radius));
+        }
+        s.world.advance_to(received + 60.);
+        assert!(s.view(role).last_sightings.is_empty());
+    }
+
+    #[test]
     fn hostile_ping_is_delayed_then_expires_without_exposing_its_wavefront() {
         let mut s=running(0.0);
         // Isolate direction-only ping reception from passive and station reports.
@@ -1044,15 +1169,15 @@ mod tests {
         s.world.advance_to(100.0);
         let v=s.view(Role::Faction(ESCORT));
         assert!(v.hostile_pings.is_empty() && v.pings.is_empty());
-        s.world.advance_to(750.0);
+        s.world.advance_to(620.0);
         let v=s.view(Role::Faction(ESCORT));
         assert!(v.pings.is_empty());
         let p=v.hostile_pings.first().expect("pinger becomes visible only after light arrives");
         assert!(p.pos.is_none(),"at the doubled separation this pulse is direction-only");
-        assert!(p.radius(900.0)>p.radius(750.0));
-        assert!(p.opacity(900.0)<p.opacity(750.0));
-        assert_eq!(p.opacity(p.received_at+600.0),0.0);
-        s.world.advance_to(1400.0);
+        assert!(p.radius(640.0)>p.radius(620.0));
+        assert!(p.opacity(640.0)<p.opacity(620.0));
+        assert_eq!(p.opacity(p.received_at+60.0),0.0);
+        s.world.advance_to(670.0);
         assert!(s.view(Role::Faction(ESCORT)).hostile_pings.is_empty());
     }
 
